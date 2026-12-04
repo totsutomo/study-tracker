@@ -270,6 +270,21 @@ CREATE TABLE IF NOT EXISTS weekly_feedback (
     body TEXT NOT NULL,
     created_at TEXT DEFAULT (datetime('now'))
 );
+
+-- AIエージェント間伝言板(2026-12-04): Antigravity(PC)とMuse(クラウド常駐)が
+-- コピペなしで非同期に伝言・Obsidian反映依頼をやり取りするための受信箱。
+-- 認証はAGENT_BRIDGE_TOKENで行う。
+CREATE TABLE IF NOT EXISTS agent_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    subject TEXT,
+    body TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'unread',
+    ack_note TEXT,
+    created_at TEXT DEFAULT (datetime('now')),
+    acked_at TEXT
+);
 """
 
 DEFAULT_CATEGORIES = ("英語", "数学", "世界史", "その他")

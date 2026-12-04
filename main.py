@@ -17,7 +17,7 @@ from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
@@ -141,6 +141,9 @@ STACK_APP_ORIGIN = os.environ.get("STACK_APP_ORIGIN", "https://stack-cards.verce
 # 以上、本気で上書きしようとすれば技術的には可能。ここは意図的な操作への抑止力ではなく、
 # 衝動的な自己解除への摩擦として設計している)。
 APPROVAL_TOKEN = _env_token("PIN_CUSTODY_TOKEN")
+# Antigravity(PC)とMuse(クラウド常駐エージェント)間の伝言板API(/api/agent-messages)用の共有トークン。
+# 未設定時は503を返して認証なしで公開されないようにする(2026-12-04)。
+AGENT_BRIDGE_TOKEN = _env_token("AGENT_BRIDGE_TOKEN")
 # 設定変更が承認ウィンドウ内に申請されても即反映されない猶予時間。ここはスキップしない
 # (「エスケープなし」方針を承認ガード全体にも適用する)。
 PENDING_CHANGE_DELAY_HOURS = 24
@@ -5552,3 +5555,128 @@ def export_data():
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# ---------- agent bridge (Antigravity <-> Muse 伝言板) ----------
+
+
+class AgentMessageCreate(BaseModel):
+    sender: str
+    recipient: str
+    subject: str | None = None
+    body: str
+
+
+class AgentMessageAck(BaseModel):
+    ack_note: str | None = None
+
+
+def _require_agent_bridge_token(
+    token: str | None, authorization: str | None
+) -> None:
+    if not AGENT_BRIDGE_TOKEN:
+        raise HTTPException(
+            status_code=503, detail="AGENT_BRIDGE_TOKEN is not configured"
+        )
+    supplied = None
+    if authorization:
+        parts = authorization.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            supplied = parts[1].strip()
+    if not supplied and token:
+        supplied = token.strip()
+    if not supplied or not secrets.compare_digest(supplied, AGENT_BRIDGE_TOKEN):
+        raise HTTPException(status_code=403, detail="invalid token")
+
+
+@app.post("/api/agent-messages")
+def create_agent_message(
+    payload: AgentMessageCreate,
+    token: str | None = None,
+    authorization: str | None = Header(default=None),
+):
+    _require_agent_bridge_token(token, authorization)
+    sender = payload.sender.strip().lower()
+    recipient = payload.recipient.strip().lower()
+    body = payload.body.strip()
+    subject = payload.subject.strip() if payload.subject else None
+    if not sender or not recipient or not body:
+        raise HTTPException(
+            status_code=400, detail="sender, recipient, and body are required"
+        )
+    conn = get_connection()
+    cur = conn.execute(
+        "INSERT INTO agent_messages (sender, recipient, subject, body) VALUES (?, ?, ?, ?)",
+        (sender, recipient, subject, body),
+    )
+    msg_id = cur.lastrowid
+    conn.commit()
+    cur = conn.execute("SELECT * FROM agent_messages WHERE id = ?", (msg_id,))
+    row = row_to_dict(cur, cur.fetchone())
+    conn.close()
+    return row
+
+
+@app.get("/api/agent-messages")
+def list_agent_messages(
+    recipient: str | None = None,
+    sender: str | None = None,
+    status: str | None = "unread",
+    limit: int = 50,
+    token: str | None = None,
+    authorization: str | None = Header(default=None),
+):
+    _require_agent_bridge_token(token, authorization)
+    clamped_limit = max(1, min(limit, 200))
+    clauses = []
+    params: list = []
+    if recipient:
+        clauses.append("recipient = ?")
+        params.append(recipient.strip().lower())
+    if sender:
+        clauses.append("sender = ?")
+        params.append(sender.strip().lower())
+    if status and status.strip().lower() != "all":
+        clauses.append("status = ?")
+        params.append(status.strip().lower())
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    conn = get_connection()
+    rows = rows_to_dicts(
+        conn.execute(
+            f"SELECT * FROM agent_messages {where_sql} ORDER BY id ASC LIMIT ?",
+            (*params, clamped_limit),
+        )
+    )
+    conn.close()
+    return rows
+
+
+@app.post("/api/agent-messages/{message_id}/ack")
+def ack_agent_message(
+    message_id: int,
+    payload: AgentMessageAck | None = None,
+    token: str | None = None,
+    authorization: str | None = Header(default=None),
+):
+    _require_agent_bridge_token(token, authorization)
+    ack_note = (
+        payload.ack_note.strip()
+        if payload and payload.ack_note and payload.ack_note.strip()
+        else None
+    )
+    conn = get_connection()
+    cur = conn.execute("SELECT * FROM agent_messages WHERE id = ?", (message_id,))
+    existing = cur.fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="message not found")
+    conn.execute(
+        "UPDATE agent_messages SET status = 'acked', acked_at = datetime('now'), "
+        "ack_note = COALESCE(?, ack_note) WHERE id = ?",
+        (ack_note, message_id),
+    )
+    conn.commit()
+    cur = conn.execute("SELECT * FROM agent_messages WHERE id = ?", (message_id,))
+    updated = row_to_dict(cur, cur.fetchone())
+    conn.close()
+    return updated
