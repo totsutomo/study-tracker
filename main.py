@@ -29,20 +29,22 @@ from database import CATEGORY_COLOR_PALETTE, get_connection, init_db, row_to_dic
 app = FastAPI(title="Compass")
 app.add_middleware(GZipMiddleware, minimum_size=500)
 
-# サーバー(Render)はUTCで動くが、とっつーは常にNZ(Pacific/Auckland、標準時UTC+12/
-# 夏時間UTC+13)にいる単一ユーザー向けアプリ。study_logs.logged_at/activation_logs.
-# triggered_at/todos.due_date等はいずれも「クライアントローカル時刻」(タイムゾーン
-# 情報なしのNZ wall-clock文字列)としてクライアント側から送られてくる設計(各Pydantic
-# モデルのコメント参照)。一方でPythonのdatetime.now()/date.today()やSQLiteの
-# datetime('now')/date('now')はサーバーの時計(UTC)を返すため、これらの値と
-# 「今日」「今週」等の境界をそのまま比較すると、NZとUTCの12〜13時間のズレの分だけ
+# サーバー(Render)はUTCで動くが、とっつーの居住地タイムゾーン(帰国前はPacific/Auckland、
+# 2026-11-30帰国・2026-12-04切替以降はAsia/Tokyo、UTC+9)基準で動く単一ユーザー向けアプリ。
+# study_logs.logged_at/activation_logs.triggered_at/todos.due_date等はいずれも
+# 「クライアントローカル時刻」(タイムゾーン情報なしのwall-clock文字列)としてクライアント側から
+# 送られてくる設計(各Pydanticモデルのコメント参照)。一方でPythonのdatetime.now()/date.today()や
+# SQLiteのdatetime('now')/date('now')はサーバーの時計(UTC)を返すため、これらの値と
+# 「今日」「今週」等の境界をそのまま比較すると、ローカル時刻とUTCのズレの分だけ
 # 判定がずれる(2026-09-21、日付跨ぎ判定バグの根本原因)。この境界判定には必ず
-# nz_now()/nz_today()/nz_day_bound()/nz_month_bound()(UTC変換はしない、NZの
+# nz_now()/nz_today()/nz_day_bound()/nz_month_bound()(UTC変換はしない、ローカルの
 # wall-clockのまま)を使い、SQL側にはバインドパラメータとして渡す(SQL関数の
-# 'now'には頼らない)。判定対象が「NZ時刻としての意味を持たない絶対時刻の経過」
+# 'now'には頼らない)。判定対象が「ローカル時刻としての意味を持たない絶対時刻の経過」
 # (例: pending_changesの猶予時間、フォーカスセッションの残り時間)である箇所は
 # 対象外(サーバー時計同士の比較で正しく動くため変更不要)。
-NZ_TZ = ZoneInfo("Pacific/Auckland")
+# 既存の定数名NZ_TZ・関数名nz_now等・JSONキーunlock_time_nz等はクライアント互換のため維持。
+APP_TZ = ZoneInfo(os.environ.get("APP_TIMEZONE", "Asia/Tokyo"))
+NZ_TZ = APP_TZ
 
 
 def nz_now() -> datetime:
