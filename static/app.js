@@ -4154,6 +4154,11 @@ function workoutStatusText(w) {
   if (!w.configured) return { cls: "", html: "Workout isn't linked yet: the read key hasn't been set on the server." };
   if (!w.ok) return { cls: "", html: "Couldn't reach the Workout app. That is not the same as no workout; the budget isn't cut while it's unreachable." };
   const skip = w.penalty_if_skip_today;
+  if (w.penalty_today?.reason === "paused" || skip?.reason === "paused") {
+    return w.today_done
+      ? { cls: "ok", html: "<b>Done today.</b> Screen budget penalty is paused." }
+      : { cls: "", html: "<b>Screen budget penalty is paused.</b> Workout history is still tracked here." };
+  }
   if (w.today_done) return { cls: "ok", html: "<b>Done today.</b> Tomorrow's Screen budget is not affected." };
   if (w.penalty_today?.reason === "not_started" && skip.reason === "not_started") {
     return { cls: "", html: "No workout recorded yet. The Screen budget penalty starts the day after your first workout (the 2-min mini counts)." };

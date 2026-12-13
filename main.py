@@ -795,10 +795,14 @@ WORKOUT_TIMEOUT_S = 4  # 起動直後に呼ぶので、Drill(15秒)より短く�
 WORKOUT_FAIL_RETRY_SECONDS = 30  # 読めなかった直後は再試行を待たせる(端末の予算確認が毎回4秒待たされないように)
 _workout_cache: dict = {"at": 0.0, "summary": None, "failed_at": 0.0}
 
-# 運動しなかった翌日のスマホ予算ペナルティ(2026-10-31)。
+# 運動しなかった翌日のスマホ予算ペナルティ(2026-10-31、2026-12-13一時停止)。
 # 「昨日の運動が0日、かつ直近7日の運動日数が4日未満」のときだけ、翌日の予算合計を2割減らす。
 # 週4日できていれば休んでも罰なし(ワークアウトの成功基準は週3〜4日)。今日やれば明日は元に戻る。
 # 最小版(2分)も運動日に数える。ワークアウトを読めない間・最初の運動記録がまだ無い間は減らさない。
+# 勉強タスクに集中するため既定で停止(環境変数 WORKOUT_PENALTY_ENABLED=1 で再開可能)。
+WORKOUT_PENALTY_ENABLED = os.environ.get("WORKOUT_PENALTY_ENABLED", "0").strip().lower() in (
+    "1", "true", "yes", "on",
+)
 WORKOUT_PENALTY_FACTOR = 0.8
 WORKOUT_PENALTY_WEEK_TARGET = 4
 
@@ -851,6 +855,21 @@ def _workout_first_date(summary: dict) -> str | None:
 def _workout_penalty(summary: dict | None, date_str: str, assume_skipped: str | None = None) -> dict:
     """予算日date_strの予算にワークアウトの罰がかかるか。applied=Trueなら予算が2割減る(reasonは理由)。
     assume_skipped: その日は運動しなかったものとして数える(「今日やらないと明日どうなるか」の予告用)"""
+    if not WORKOUT_PENALTY_ENABLED:
+        week_days = 0
+        if summary is not None:
+            dates = set(summary["recent_dates"])
+            if assume_skipped:
+                dates.discard(assume_skipped)
+            day = date.fromisoformat(date_str)
+            week_days = sum(1 for i in range(1, 8) if (day - timedelta(days=i)).isoformat() in dates)
+        return {
+            "week_days": week_days,
+            "week_target": WORKOUT_PENALTY_WEEK_TARGET,
+            "factor": WORKOUT_PENALTY_FACTOR,
+            "applied": False,
+            "reason": "paused",
+        }
     if summary is None:
         return {"applied": False, "reason": "unknown"}
     first = _workout_first_date(summary)
@@ -3812,7 +3831,7 @@ def _compute_screen_budget_status(conn, date: str) -> dict:
     )
     todo_bonus = round(params["todo_bonus_max"] * todo_rate)
     budget = min(params["baseline_minutes"] + study_bonus + todo_bonus, params["daily_cap"])
-    workout_penalty = _workout_penalty(_workout_summary(False), date)
+    workout_penalty = _workout_penalty(_workout_summary(False) if WORKOUT_PENALTY_ENABLED else None, date)
     if workout_penalty["applied"]:
         workout_penalty["minutes_removed"] = budget - round(budget * WORKOUT_PENALTY_FACTOR)
         budget -= workout_penalty["minutes_removed"]
