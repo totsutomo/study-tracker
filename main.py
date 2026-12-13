@@ -480,10 +480,18 @@ class PendingChangeCreate(BaseModel):
 
 class PhoneLockStartIn(BaseModel):
     minutes: int | None = None
-    until_time: str | None = None  # "HH:MM" in NZ local time
+    until_time: str | None = None  # "HH:MM" in local time
     mode: str = "strict"  # "strict" | "study"
     lock_id: str | None = None
     source: str = "compass"  # "compass" | "utility"
+
+
+class PcLockStartIn(BaseModel):
+    minutes: int | None = None
+    until_time: str | None = None  # "HH:MM" in local time
+    mode: str = "strict"  # "strict" | "study"
+    lock_id: str | None = None
+    source: str = "compass"  # "compass" | "focusguard"
 
 
 class PhoneLockUnlockIn(BaseModel):
@@ -4039,8 +4047,8 @@ __BODY__
 </html>"""
 
 
-def _read_phone_lock_raw(conn) -> dict | None:
-    row = conn.execute("SELECT value FROM settings WHERE key = 'phone_lock'").fetchone()
+def _read_device_lock_raw(conn, settings_key: str) -> dict | None:
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (settings_key,)).fetchone()
     if row is None or not row[0]:
         return None
     try:
@@ -4050,8 +4058,8 @@ def _read_phone_lock_raw(conn) -> dict | None:
         return None
 
 
-def _read_revoked_phone_lock_ids(conn) -> list[str]:
-    row = conn.execute("SELECT value FROM settings WHERE key = 'phone_lock_revoked_ids'").fetchone()
+def _read_revoked_device_lock_ids(conn, revoked_key: str) -> list[str]:
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (revoked_key,)).fetchone()
     if row is None or not row[0]:
         return []
     try:
@@ -4061,23 +4069,23 @@ def _read_revoked_phone_lock_ids(conn) -> list[str]:
         return []
 
 
-def _record_revoked_phone_lock_id(conn, lock_id: str | None):
+def _record_revoked_device_lock_id(conn, revoked_key: str, lock_id: str | None):
     if not lock_id:
         return
-    ids = _read_revoked_phone_lock_ids(conn)
+    ids = _read_revoked_device_lock_ids(conn, revoked_key)
     if lock_id not in ids:
         ids.append(lock_id)
     ids = ids[-20:]
     conn.execute(
-        "INSERT INTO settings (key, value) VALUES ('phone_lock_revoked_ids', ?) "
+        "INSERT INTO settings (key, value) VALUES (?, ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (json.dumps(ids),),
+        (revoked_key, json.dumps(ids)),
     )
 
 
-def _phone_lock_status(conn) -> dict:
-    revoked = _read_revoked_phone_lock_ids(conn)
-    raw = _read_phone_lock_raw(conn)
+def _device_lock_status(conn, settings_key: str, revoked_key: str) -> dict:
+    revoked = _read_revoked_device_lock_ids(conn, revoked_key)
+    raw = _read_device_lock_raw(conn, settings_key)
     if not raw or not raw.get("unlock_at"):
         return {
             "active": False,
@@ -4133,26 +4141,76 @@ def _phone_lock_status(conn) -> dict:
     }
 
 
-def _render_phone_lock_approve_html(phone_lock: dict, pin_is_set: bool) -> str:
-    if not phone_lock.get("active"):
+def _read_phone_lock_raw(conn) -> dict | None:
+    return _read_device_lock_raw(conn, "phone_lock")
+
+
+def _read_revoked_phone_lock_ids(conn) -> list[str]:
+    return _read_revoked_device_lock_ids(conn, "phone_lock_revoked_ids")
+
+
+def _record_revoked_phone_lock_id(conn, lock_id: str | None):
+    _record_revoked_device_lock_id(conn, "phone_lock_revoked_ids", lock_id)
+
+
+def _phone_lock_status(conn) -> dict:
+    return _device_lock_status(conn, "phone_lock", "phone_lock_revoked_ids")
+
+
+def _read_pc_lock_raw(conn) -> dict | None:
+    return _read_device_lock_raw(conn, "pc_lock")
+
+
+def _read_revoked_pc_lock_ids(conn) -> list[str]:
+    return _read_revoked_device_lock_ids(conn, "pc_lock_revoked_ids")
+
+
+def _record_revoked_pc_lock_id(conn, lock_id: str | None):
+    _record_revoked_device_lock_id(conn, "pc_lock_revoked_ids", lock_id)
+
+
+def _pc_lock_status(conn) -> dict:
+    return _device_lock_status(conn, "pc_lock", "pc_lock_revoked_ids")
+
+
+def _render_device_lock_approve_html(
+    lock_state: dict,
+    pin_is_set: bool,
+    label_ja: str,
+    input_id: str,
+    btn_id: str,
+) -> str:
+    if not lock_state.get("active"):
         return ""
-    remaining_min = max(1, (int(phone_lock.get("remaining_sec") or 0) + 59) // 60)
-    mode_label = "完全ロック" if phone_lock.get("mode") == "strict" else "勉強アプリのみ許可"
-    unlock_time = html.escape(str(phone_lock.get("unlock_time_nz") or ""))
+    remaining_min = max(1, (int(lock_state.get("remaining_sec") or 0) + 59) // 60)
+    mode_label = "完全ロック" if lock_state.get("mode") == "strict" else "勉強アプリのみ許可"
+    unlock_time = html.escape(str(lock_state.get("unlock_time_nz") or ""))
     if not pin_is_set:
         return (
             '<div class="status locked">'
-            f'現在スマホロック中(残り約{remaining_min}分、{unlock_time}まで / {mode_label})。'
+            f'現在{label_ja}中(残り約{remaining_min}分、{unlock_time}まで / {mode_label})。'
             '解除するには下で先にPINを設定してください。'
             '</div>'
         )
     return (
         '<div class="pending-item" style="border-color:#c62828;background:#fdecea;margin-bottom:16px;">'
-        '<div class="type" style="color:#c62828;">スマホロックを今すぐ解除する</div>'
+        f'<div class="type" style="color:#c62828;">{label_ja}を今すぐ解除する</div>'
         f'<p class="note" style="margin:4px 0 10px;color:#333;">現在ロック中: 残り約{remaining_min}分 ({unlock_time}まで・{mode_label})</p>'
-        '<input type="password" id="phoneLockUnlockPin" placeholder="PIN" autocomplete="off">'
-        '<button type="button" id="phoneLockUnlockBtn" style="background:#c62828;">スマホロックを今すぐ解除する</button>'
+        f'<input type="password" id="{input_id}" placeholder="PIN" autocomplete="off">'
+        f'<button type="button" id="{btn_id}" style="background:#c62828;">{label_ja}を今すぐ解除する</button>'
         '</div>'
+    )
+
+
+def _render_phone_lock_approve_html(phone_lock: dict, pin_is_set: bool) -> str:
+    return _render_device_lock_approve_html(
+        phone_lock, pin_is_set, "スマホロック", "phoneLockUnlockPin", "phoneLockUnlockBtn"
+    )
+
+
+def _render_pc_lock_approve_html(pc_lock: dict, pin_is_set: bool) -> str:
+    return _render_device_lock_approve_html(
+        pc_lock, pin_is_set, "PCロック", "pcLockUnlockPin", "pcLockUnlockBtn"
     )
 
 
@@ -4162,6 +4220,7 @@ def _render_approve_page(
     pending: list[dict],
     token: str | None,
     phone_lock: dict | None = None,
+    pc_lock: dict | None = None,
 ) -> str:
     if status["active"]:
         remaining_min = max(
@@ -4249,6 +4308,7 @@ document.querySelectorAll('.cancel').forEach((btn) => {
 """
 
     phone_lock_html = _render_phone_lock_approve_html(phone_lock or {}, pin_is_set)
+    pc_lock_html = _render_pc_lock_approve_html(pc_lock or {}, pin_is_set)
     phone_lock_script = """
 const phoneLockUnlockBtn = document.getElementById('phoneLockUnlockBtn');
 if (phoneLockUnlockBtn) {
@@ -4263,11 +4323,25 @@ if (phoneLockUnlockBtn) {
     else { alert('解除に失敗しました(PINを確認してください)'); }
   });
 }
+const pcLockUnlockBtn = document.getElementById('pcLockUnlockBtn');
+if (pcLockUnlockBtn) {
+  pcLockUnlockBtn.addEventListener('click', async () => {
+    const pin = document.getElementById('pcLockUnlockPin').value;
+    const res = await fetch('/approve/pc-lock/unlock', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({token: TOKEN, pin: pin}),
+    });
+    if (res.ok) { alert('PCロックを解除しました'); location.reload(); }
+    else { alert('解除に失敗しました(PINを確認してください)'); }
+  });
+}
 """
 
     body = (
         '<script>const TOKEN = ' + json.dumps(token) + ';</script>'
         + phone_lock_html
+        + pc_lock_html
         + approve_html
         + pin_manage_html
         + '<h2>反映待ちの変更</h2>'
@@ -4285,12 +4359,13 @@ def approve_page(token: str | None = None):
     status = _unlock_status(conn)
     pin_is_set = _read_pin(conn) is not None
     phone_lock = _phone_lock_status(conn)
+    pc_lock = _pc_lock_status(conn)
     pending = rows_to_dicts(conn.execute(
         "SELECT id, action_type, payload, created_at, apply_after FROM pending_changes "
         "WHERE applied = 0 ORDER BY created_at ASC"
     ))
     conn.close()
-    return HTMLResponse(_render_approve_page(status, pin_is_set, pending, token, phone_lock))
+    return HTMLResponse(_render_approve_page(status, pin_is_set, pending, token, phone_lock, pc_lock))
 
 
 @app.post("/approve")
@@ -4312,27 +4387,44 @@ def approve_submit(payload: ApproveIn):
     return {"ok": True, "expires_at": expires_at}
 
 
-@app.post("/approve/phone-lock/unlock")
-def approve_unlock_phone_lock(payload: PhoneLockUnlockIn):
+def _approve_unlock_device_lock(payload: PhoneLockUnlockIn, settings_key: str, revoked_key: str):
     if not APPROVAL_TOKEN or payload.token != APPROVAL_TOKEN:
         raise HTTPException(status_code=403, detail="invalid token")
     conn = get_connection()
     if not _verify_pin(conn, payload.pin):
         conn.close()
         raise HTTPException(status_code=403, detail="invalid pin")
-    raw = _read_phone_lock_raw(conn)
+    raw = _read_device_lock_raw(conn, settings_key)
     if raw and raw.get("lock_id"):
-        _record_revoked_phone_lock_id(conn, str(raw["lock_id"]))
-    conn.execute("DELETE FROM settings WHERE key = 'phone_lock'")
+        _record_revoked_device_lock_id(conn, revoked_key, str(raw["lock_id"]))
+    conn.execute("DELETE FROM settings WHERE key = ?", (settings_key,))
     conn.commit()
     conn.close()
     return {"ok": True}
+
+
+@app.post("/approve/phone-lock/unlock")
+def approve_unlock_phone_lock(payload: PhoneLockUnlockIn):
+    return _approve_unlock_device_lock(payload, "phone_lock", "phone_lock_revoked_ids")
+
+
+@app.post("/approve/pc-lock/unlock")
+def approve_unlock_pc_lock(payload: PhoneLockUnlockIn):
+    return _approve_unlock_device_lock(payload, "pc_lock", "pc_lock_revoked_ids")
 
 
 @app.get("/api/phone-lock")
 def get_phone_lock_status():
     conn = get_connection()
     status = _phone_lock_status(conn)
+    conn.close()
+    return status
+
+
+@app.get("/api/pc-lock")
+def get_pc_lock_status():
+    conn = get_connection()
+    status = _pc_lock_status(conn)
     conn.close()
     return status
 
@@ -4358,21 +4450,25 @@ def _resolve_phone_lock_unlock_utc(minutes: int | None, until_time: str | None) 
     return utc_now_naive() + timedelta(minutes=minutes)
 
 
-@app.post("/api/phone-lock")
-def start_phone_lock(payload: PhoneLockStartIn):
+def _start_device_lock(
+    payload,
+    settings_key: str,
+    revoked_key: str,
+    allowed_sources: tuple[str, ...],
+):
     if payload.mode not in ("strict", "study"):
         raise HTTPException(status_code=400, detail="invalid mode")
     new_unlock = _resolve_phone_lock_unlock_utc(payload.minutes, payload.until_time)
-    source = payload.source if payload.source in ("compass", "utility") else "compass"
+    source = payload.source if payload.source in allowed_sources else "compass"
     conn = get_connection()
-    revoked = _read_revoked_phone_lock_ids(conn)
+    revoked = _read_revoked_device_lock_ids(conn, revoked_key)
     if payload.lock_id and payload.lock_id in revoked:
-        status = _phone_lock_status(conn)
+        status = _device_lock_status(conn, settings_key, revoked_key)
         conn.close()
         return {"ok": False, "revoked": True, **status}
 
     now_utc = utc_now_naive()
-    current = _phone_lock_status(conn)
+    current = _device_lock_status(conn, settings_key, revoked_key)
     if current["active"] and current["unlock_at_utc"]:
         # ロック中の短縮や「完全ロック→勉強アプリ許可」への緩和は本人操作では許さない
         cur_unlock = datetime.fromisoformat(current["unlock_at_utc"])
@@ -4394,14 +4490,24 @@ def start_phone_lock(payload: PhoneLockStartIn):
         "source": final_source,
     }
     conn.execute(
-        "INSERT INTO settings (key, value) VALUES ('phone_lock', ?) "
+        "INSERT INTO settings (key, value) VALUES (?, ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (json.dumps(record),),
+        (settings_key, json.dumps(record)),
     )
     conn.commit()
-    status = _phone_lock_status(conn)
+    status = _device_lock_status(conn, settings_key, revoked_key)
     conn.close()
     return {"ok": True, "revoked": False, **status}
+
+
+@app.post("/api/phone-lock")
+def start_phone_lock(payload: PhoneLockStartIn):
+    return _start_device_lock(payload, "phone_lock", "phone_lock_revoked_ids", ("compass", "utility"))
+
+
+@app.post("/api/pc-lock")
+def start_pc_lock(payload: PcLockStartIn):
+    return _start_device_lock(payload, "pc_lock", "pc_lock_revoked_ids", ("compass", "focusguard"))
 
 
 @app.post("/approve/pin")
@@ -5151,6 +5257,14 @@ def focus_session_status(token: str | None = None):
     result["phone_lock_remaining_sec"] = pl["remaining_sec"]
     result["phone_lock_id"] = pl["lock_id"]
     result["phone_lock_revoked_ids"] = pl["revoked_ids"]
+    # 規定時間のPCロック(2026-12-13): Compass/FocusGuardどちらから始めても共有し、美緒のPINでのみ途中解除可
+    pcl = _pc_lock_status(conn)
+    result["pc_lock_active"] = pcl["active"]
+    result["pc_lock_mode"] = pcl["mode"]
+    result["pc_lock_remaining_sec"] = pcl["remaining_sec"]
+    result["pc_lock_unlock_at_utc"] = pcl["unlock_at_utc"]
+    result["pc_lock_id"] = pcl["lock_id"]
+    result["pc_lock_revoked_ids"] = pcl["revoked_ids"]
     conn.close()
     return result
 

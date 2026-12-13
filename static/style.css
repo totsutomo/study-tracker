@@ -5525,6 +5525,10 @@ body.quick-open #tabbar {
   margin-bottom: 12px;
 }
 
+.phone-lock-panel .device-lock-target-toggle {
+  grid-template-columns: 1fr 1fr 1fr;
+}
+
 .phone-lock-panel .period-btn {
   width: 100%;
   padding: 10px 8px;

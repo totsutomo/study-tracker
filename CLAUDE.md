@@ -33,8 +33,9 @@
 - **Activation Log (`activation_logs`)**:
   - 表示画面: Now Dock / ⚡メニュー / 復帰パネル / 就寝前 Step3 / Mood › Slacking
   - 更新経路: 変更後は `refreshActivation()` を通す。
-- **Category (`categories`) / Study Goals (`settings`) / Life Tree (`life_goals`) / Phone Lock**:
+- **Category (`categories`) / Study Goals (`settings`) / Life Tree (`life_goals`) / Device Lock (Phone & PC)**:
   - Category変更時は ToDo・Calendar・Study・Todayサイドバー・Screen予算へ横断反映。Life Treeの作成・削除は意図的にAI/API管理。
+  - Device Lock(Phone / PC)は `#phone-lock-panel`(⚡メニュー `Device lock`)・`#start-panel`・Now Dock(`#phone-lock-now`/`#pc-lock-now`)・`/approve` のすべてが `/api/phone-lock`・`/api/pc-lock` を単一経路で共有する。
 
 ## 起動・検証・デプロイ手順
 - **構文チェック**: `python -m compileall -q main.py database.py` / `node --check static/app.js`

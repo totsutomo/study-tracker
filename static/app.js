@@ -949,7 +949,7 @@ async function syncWorkoutTodos({ fresh = false } = {}) {
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
     syncWorkoutTodos({ fresh: true });
-    loadPhoneLockStatus();
+    loadDeviceLockStatuses();
     loadScreenBudget();
   }
 });
@@ -1472,6 +1472,16 @@ settingsBackdrop.addEventListener("click", closeSettingsPanel);
 
 const RELEASES = [
   {
+    id: "2026-12-13-pc-lock",
+    date: "13/12/2026",
+    title: "Timed PC lock (Strict & Study modes)",
+    items: [
+      "Extended Device Lock (S then P) and Study Start Panel to lock your PC (or both Phone and PC) by duration or until a set time",
+      "Added Strict (Windows lock screen) and Study apps ok (study apps and whitelisted study sites only) modes synced with FocusGuard",
+      "Added early PC unlock via Mio's approval page PIN",
+    ],
+  },
+  {
     id: "2026-12-13",
     date: "13/12/2026",
     title: "Cross-tab symmetry, bug fixes & unified controls",
@@ -1946,6 +1956,10 @@ function openStartPanel(subject, todoId) {
   setStartPhoneLockMode(prefs.phoneLockMode || "strict");
   document.getElementById("start-phone-lock-minutes").value = prefs.phoneLockMinutes || 45;
   syncStartPhoneLockVisibility();
+  document.getElementById("start-pc-lock").checked = !!prefs.pcLock;
+  setStartPcLockMode(prefs.pcLockMode || "strict");
+  document.getElementById("start-pc-lock-minutes").value = prefs.pcLockMinutes || 45;
+  syncStartPcLockVisibility();
   syncStartOptionsSummary();
   const fold = document.getElementById("start-options-fold");
   if (fold) fold.open = false;
@@ -1979,8 +1993,12 @@ const DEFAULT_START_PREFS = {
   phoneLock: false,
   phoneLockMode: "strict",
   phoneLockMinutes: 45,
+  pcLock: false,
+  pcLockMode: "strict",
+  pcLockMinutes: 45,
 };
 let startPhoneLockMode = "strict";
+let startPcLockMode = "strict";
 
 function setStartPhoneLockMode(mode) {
   startPhoneLockMode = mode === "study" ? "study" : "strict";
@@ -1995,6 +2013,19 @@ function syncStartPhoneLockVisibility() {
   document.getElementById("start-phone-lock-duration-row").classList.toggle("hidden", !checked || startMode === "countdown");
 }
 
+function setStartPcLockMode(mode) {
+  startPcLockMode = mode === "study" ? "study" : "strict";
+  document.querySelectorAll("#start-pc-lock-mode .period-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.lockMode === startPcLockMode);
+  });
+}
+
+function syncStartPcLockVisibility() {
+  const checked = document.getElementById("start-pc-lock").checked;
+  document.getElementById("start-pc-lock-options").classList.toggle("hidden", !checked);
+  document.getElementById("start-pc-lock-duration-row").classList.toggle("hidden", !checked || startMode === "countdown");
+}
+
 document.getElementById("start-phone-lock").addEventListener("change", syncStartPhoneLockVisibility);
 document.querySelectorAll("#start-phone-lock-mode .period-btn").forEach((btn) => {
   btn.addEventListener("click", () => setStartPhoneLockMode(btn.dataset.lockMode));
@@ -2002,6 +2033,16 @@ document.querySelectorAll("#start-phone-lock-mode .period-btn").forEach((btn) =>
 document.querySelectorAll("#start-phone-lock-duration-row [data-lock-minutes]").forEach((btn) => {
   btn.addEventListener("click", () => {
     document.getElementById("start-phone-lock-minutes").value = btn.dataset.lockMinutes;
+  });
+});
+
+document.getElementById("start-pc-lock").addEventListener("change", syncStartPcLockVisibility);
+document.querySelectorAll("#start-pc-lock-mode .period-btn").forEach((btn) => {
+  btn.addEventListener("click", () => setStartPcLockMode(btn.dataset.lockMode));
+});
+document.querySelectorAll("#start-pc-lock-duration-row [data-lock-minutes]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.getElementById("start-pc-lock-minutes").value = btn.dataset.lockMinutes;
   });
 });
 
@@ -2031,6 +2072,7 @@ function setStartMode(mode) {
   });
   document.getElementById("start-duration-row").classList.toggle("hidden", mode !== "countdown");
   syncStartPhoneLockVisibility();
+  syncStartPcLockVisibility();
 }
 
 document.querySelectorAll("#start-mode-toggle .period-btn").forEach((btn) => {
@@ -2060,12 +2102,20 @@ document.getElementById("start-begin-btn").addEventListener("click", () => {
   const keepAwake = document.getElementById("start-keep-awake").checked;
   const resetOnReopen = document.getElementById("start-reset-on-reopen").checked;
   const phoneLock = document.getElementById("start-phone-lock").checked;
+  const pcLock = document.getElementById("start-pc-lock").checked;
   const countdownMinutes = parseInt(document.getElementById("start-duration-input").value, 10);
   const phoneLockMinutes = startMode === "countdown"
     ? countdownMinutes
     : parseInt(document.getElementById("start-phone-lock-minutes").value, 10);
+  const pcLockMinutes = startMode === "countdown"
+    ? countdownMinutes
+    : parseInt(document.getElementById("start-pc-lock-minutes").value, 10);
   if (phoneLock && (!phoneLockMinutes || phoneLockMinutes < 1 || phoneLockMinutes > 720)) {
     showToast("Enter a phone lock duration between 1 and 720 min");
+    return;
+  }
+  if (pcLock && (!pcLockMinutes || pcLockMinutes < 1 || pcLockMinutes > 720)) {
+    showToast("Enter a PC lock duration between 1 and 720 min");
     return;
   }
   let targetMs = null;
@@ -2093,10 +2143,16 @@ document.getElementById("start-begin-btn").addEventListener("click", () => {
     phoneLock,
     phoneLockMode: startPhoneLockMode,
     phoneLockMinutes: parseInt(document.getElementById("start-phone-lock-minutes").value, 10) || 45,
+    pcLock,
+    pcLockMode: startPcLockMode,
+    pcLockMinutes: parseInt(document.getElementById("start-pc-lock-minutes").value, 10) || 45,
   });
   closeStartPanel();
   if (phoneLock) {
     startPhoneLock(phoneLockMinutes, startPhoneLockMode).catch(() => {});
+  }
+  if (pcLock) {
+    startPcLock(pcLockMinutes, startPcLockMode).catch(() => {});
   }
   beginSession(subject, todoId, startMode, targetMs, clockOnly, trigger, keepAwake, resetOnReopen);
 });
@@ -9090,7 +9146,7 @@ async function hydrateFromCache() {
     if (!document.hidden) loadScreenBudget();
   }, 30000);
   setInterval(() => {
-    if (!document.hidden) loadPhoneLockStatus();
+    if (!document.hidden) loadDeviceLockStatuses();
   }, 30000);
 
   // 以前は「ToDo→期限切れスキップ→残り15件」と段階ごとに前の完了を待っていたため、Scores・
@@ -9118,7 +9174,7 @@ async function hydrateFromCache() {
     loadHourlyChart(),
     loadGoalProgress(),
     loadScreenBudget(),
-    loadPhoneLockStatus(),
+    loadDeviceLockStatuses(),
     loadWorkout(),
     loadScoresTab(),
     loadStudyDrivers(),
@@ -9668,6 +9724,13 @@ function renderQuickNow() {
         <span class="meta">Unlock via Mio</span>
       </div>`);
   }
+  if (pcLockUntilMs && Date.now() < pcLockUntilMs) {
+    items.push(`
+      <div class="quick-now-card slack">
+        <div class="quick-now-text"><span>${ICONS.lock} ${escapeHtml(pcLockLabel())}</span></div>
+        <span class="meta">Unlock via Mio</span>
+      </div>`);
+  }
   const list = document.getElementById("quick-now-list");
   const html = items.join("");
   // 押している最中に描き直すとタップが失われるため、中身が変わった時だけ差し替える
@@ -9732,7 +9795,7 @@ document.getElementById("quick-phone-lock-btn").addEventListener("click", () => 
   openPhoneLockPanel();
 });
 
-// ---------- phone lock (2026-11-19) ----------
+// ---------- device lock: phone & pc (2026-11-19 / 2026-12-13) ----------
 
 let phoneLockUntilMs = 0;
 let phoneLockMode = "strict";
@@ -9740,6 +9803,22 @@ let phoneLockUnlockTimeNz = "";
 let phoneLockId = "";
 let phoneLockTriggeredAtMs = 0;
 let phoneLockTickInterval = null;
+
+let pcLockUntilMs = 0;
+let pcLockMode = "strict";
+let pcLockUnlockTimeNz = "";
+let pcLockId = "";
+let pcLockTickInterval = null;
+
+const DEVICE_LOCK_TARGET_KEY = "compass:deviceLockTarget";
+let deviceLockPanelTarget = (() => {
+  try {
+    const saved = localStorage.getItem(DEVICE_LOCK_TARGET_KEY);
+    return (saved === "phone" || saved === "pc" || saved === "both") ? saved : "phone";
+  } catch {
+    return "phone";
+  }
+})();
 let phoneLockPanelMode = "strict";
 let phoneLockPanelKind = "duration";
 
@@ -9748,6 +9827,13 @@ function phoneLockLabel() {
   const modeText = phoneLockMode === "strict" ? "Strict" : "Study apps ok";
   const untilText = phoneLockUnlockTimeNz ? ` · until ${phoneLockUnlockTimeNz}` : "";
   return `Phone locked · ${remMin} min left${untilText} · ${modeText}`;
+}
+
+function pcLockLabel() {
+  const remMin = Math.max(1, Math.ceil((pcLockUntilMs - Date.now()) / 60000));
+  const modeText = pcLockMode === "strict" ? "Strict" : "Study apps ok";
+  const untilText = pcLockUnlockTimeNz ? ` · until ${pcLockUnlockTimeNz}` : "";
+  return `PC locked · ${remMin} min left${untilText} · ${modeText}`;
 }
 
 function phoneLockAccessibilityMarker() {
@@ -9768,6 +9854,18 @@ function updatePhoneLockBanner() {
       (marker ? ` <span class="lock-a11y-token">${escapeHtml(marker)}</span>` : "");
   } else {
     strip.removeAttribute("aria-label");
+  }
+  positionNowDock();
+}
+
+function updatePcLockBanner() {
+  const strip = document.getElementById("pc-lock-now");
+  if (!strip) return;
+  const active = pcLockUntilMs > Date.now();
+  strip.classList.toggle("hidden", !active);
+  if (active) {
+    document.getElementById("pc-lock-now-label").innerHTML =
+      `${ICONS.lock} ${escapeHtml(pcLockLabel())}`;
   }
   positionNowDock();
 }
@@ -9802,6 +9900,35 @@ function applyPhoneLockStatus(status) {
   renderQuickNow();
 }
 
+function applyPcLockStatus(status) {
+  if (status && status.active && status.remaining_sec > 0) {
+    pcLockUntilMs = Date.now() + status.remaining_sec * 1000;
+    pcLockMode = status.mode === "study" ? "study" : "strict";
+    pcLockUnlockTimeNz = status.unlock_time_nz || "";
+    if (status.lock_id) pcLockId = status.lock_id;
+    if (!pcLockTickInterval) {
+      pcLockTickInterval = setInterval(() => {
+        if (Date.now() >= pcLockUntilMs) {
+          pcLockUntilMs = 0;
+          clearInterval(pcLockTickInterval);
+          pcLockTickInterval = null;
+        }
+        updatePcLockBanner();
+      }, 15000);
+    }
+  } else {
+    pcLockUntilMs = 0;
+    pcLockUnlockTimeNz = "";
+    pcLockId = "";
+    if (pcLockTickInterval) {
+      clearInterval(pcLockTickInterval);
+      pcLockTickInterval = null;
+    }
+  }
+  updatePcLockBanner();
+  renderQuickNow();
+}
+
 async function loadPhoneLockStatus() {
   try {
     const status = await api("/api/phone-lock");
@@ -9811,6 +9938,19 @@ async function loadPhoneLockStatus() {
   }
 }
 
+async function loadPcLockStatus() {
+  try {
+    const status = await api("/api/pc-lock");
+    applyPcLockStatus(status);
+  } catch {
+    // 読み込み失敗時は直近状態を保つ
+  }
+}
+
+async function loadDeviceLockStatuses() {
+  await Promise.allSettled([loadPhoneLockStatus(), loadPcLockStatus()]);
+}
+
 function generateLockId() {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
@@ -9818,7 +9958,7 @@ function generateLockId() {
   return `lock-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-async function startPhoneLock(minutes, mode, untilTime = null) {
+async function startPhoneLock(minutes, mode, untilTime = null, { silentToast = false } = {}) {
   const lockId = generateLockId();
   const normalizedMode = mode === "study" ? "study" : "strict";
   const estMinutes = untilTime ? (untilTimeMinutesDiff(untilTime) || 45) : (minutes || 45);
@@ -9850,7 +9990,9 @@ async function startPhoneLock(minutes, mode, untilTime = null) {
       if (document.title.includes(lockId)) document.title = "Compass";
     }, 15000);
   }
-  showToast(untilTime ? `Phone locked until ${untilTime}` : `Phone locked for ${estMinutes} min`);
+  if (!silentToast) {
+    showToast(untilTime ? `Phone locked until ${untilTime}` : `Phone locked for ${estMinutes} min`);
+  }
 
   // 2) バックグラウンドでサーバーへ同期(keepaliveで画面ロック直後でも通信が途切れにくいようにする)
   const payload = untilTime
@@ -9865,6 +10007,48 @@ async function startPhoneLock(minutes, mode, untilTime = null) {
     applyPhoneLockStatus(res);
   } catch (err) {
     // Android側(Utility)のsyncPendingToServerでも再送されるため、ここでは状態を消さない
+  }
+}
+
+async function startPcLock(minutes, mode, untilTime = null, { silentToast = false } = {}) {
+  const lockId = generateLockId();
+  const normalizedMode = mode === "study" ? "study" : "strict";
+  const estMinutes = untilTime ? (untilTimeMinutesDiff(untilTime) || 45) : (minutes || 45);
+  const estUnlockTime = untilTime || (() => {
+    const d = new Date(Date.now() + estMinutes * 60000);
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  })();
+
+  pcLockId = lockId;
+  const optimisticRemainingSec = Math.max(
+    pcLockUntilMs > Date.now() ? Math.ceil((pcLockUntilMs - Date.now()) / 1000) : 0,
+    estMinutes * 60,
+  );
+  const optimisticMode = (pcLockUntilMs > Date.now() && pcLockMode === "strict") ? "strict" : normalizedMode;
+  applyPcLockStatus({
+    active: true,
+    remaining_sec: optimisticRemainingSec,
+    mode: optimisticMode,
+    unlock_time_nz: estUnlockTime,
+    lock_id: lockId,
+  });
+  if (!silentToast) {
+    showToast(untilTime ? `PC locked until ${untilTime}` : `PC locked for ${estMinutes} min`);
+  }
+
+  const payload = untilTime
+    ? { until_time: untilTime, mode: normalizedMode, lock_id: lockId, source: "compass" }
+    : { minutes, mode: normalizedMode, lock_id: lockId, source: "compass" };
+
+  try {
+    const res = await api("/api/pc-lock", {
+      method: "POST",
+      keepalive: true,
+      body: JSON.stringify(payload),
+    });
+    applyPcLockStatus(res);
+  } catch (err) {
+    // 通信失敗時もローカルFocusGuardの同期を待つ
   }
 }
 
@@ -9884,29 +10068,61 @@ function untilTimeMinutesDiff(hhmm) {
   return Math.max(1, Math.round((target - now) / 60000));
 }
 
+function deviceLockTargetLabel() {
+  if (deviceLockPanelTarget === "pc") return "PC";
+  if (deviceLockPanelTarget === "both") return "phone & PC";
+  return "phone";
+}
+
 function syncPhoneLockSubmitLabel() {
   const btn = document.getElementById("phone-lock-submit");
+  const targetWord = deviceLockTargetLabel();
+  const strictBtn = document.getElementById("phone-lock-strict-btn");
+  if (strictBtn) {
+    strictBtn.textContent = deviceLockPanelTarget === "pc" ? "Strict (lock screen)" : (deviceLockPanelTarget === "both" ? "Strict (full lock)" : "Strict (calls only)");
+  }
+  const noteEl = document.getElementById("phone-lock-note");
+  if (noteEl) {
+    if (deviceLockPanelTarget === "pc") {
+      noteEl.textContent = "Syncs to FocusGuard within 15 seconds. Once started, early unlock requires Mio's PIN on the approval page.";
+    } else if (deviceLockPanelTarget === "both") {
+      noteEl.textContent = "Locks both your phone and PC (syncs to FocusGuard within 15s). Early unlock requires Mio's PIN on the approval page.";
+    } else {
+      noteEl.textContent = "Turns on Do Not Disturb automatically. Once started, early unlock requires Mio's PIN on the approval page.";
+    }
+  }
   if (phoneLockPanelKind === "until") {
     const val = document.getElementById("phone-lock-until-input").value;
     const diff = untilTimeMinutesDiff(val);
     const preview = document.getElementById("phone-lock-until-preview");
     if (!diff) {
       preview.textContent = "Pick a time";
-      btn.textContent = "Lock phone";
+      btn.textContent = `Lock ${targetWord}`;
     } else if (diff > 720) {
       preview.textContent = "Max 12 hr";
-      btn.textContent = "Lock phone";
+      btn.textContent = `Lock ${targetWord}`;
     } else {
       preview.textContent = `${formatLogDuration(diff)} · until ${val}`;
-      btn.textContent = `Lock phone until ${val}`;
+      btn.textContent = `Lock ${targetWord} until ${val}`;
     }
     return;
   }
   const mins = parseInt(document.getElementById("phone-lock-minutes").value, 10) || 0;
-  btn.textContent = mins > 0 ? `Lock phone for ${mins} min` : "Lock phone";
+  btn.textContent = mins > 0 ? `Lock ${targetWord} for ${mins} min` : `Lock ${targetWord}`;
   document.querySelectorAll("#phone-lock-presets [data-minutes]").forEach((b) => {
     b.classList.toggle("active", Number(b.dataset.minutes) === mins);
   });
+}
+
+function setDeviceLockPanelTarget(target) {
+  deviceLockPanelTarget = (target === "pc" || target === "both") ? target : "phone";
+  try {
+    localStorage.setItem(DEVICE_LOCK_TARGET_KEY, deviceLockPanelTarget);
+  } catch {}
+  document.querySelectorAll("#device-lock-target-toggle .period-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.target === deviceLockPanelTarget);
+  });
+  syncPhoneLockSubmitLabel();
 }
 
 function setPhoneLockPanelKind(kind) {
@@ -9929,6 +10145,7 @@ function setPhoneLockPanelMode(mode) {
 function openPhoneLockPanel() {
   const untilInput = document.getElementById("phone-lock-until-input");
   if (!untilInput.value) untilInput.value = defaultUntilTimeValue();
+  setDeviceLockPanelTarget(deviceLockPanelTarget);
   setPhoneLockPanelKind(phoneLockPanelKind);
   setPhoneLockPanelMode(phoneLockPanelMode);
   document.getElementById("phone-lock-backdrop").classList.remove("hidden");
@@ -9943,6 +10160,9 @@ function closePhoneLockPanel() {
 
 document.getElementById("phone-lock-close").addEventListener("click", closePhoneLockPanel);
 document.getElementById("phone-lock-backdrop").addEventListener("click", closePhoneLockPanel);
+document.querySelectorAll("#device-lock-target-toggle .period-btn").forEach((btn) => {
+  btn.addEventListener("click", () => setDeviceLockPanelTarget(btn.dataset.target));
+});
 document.querySelectorAll("#phone-lock-kind-toggle .period-btn").forEach((btn) => {
   btn.addEventListener("click", () => setPhoneLockPanelKind(btn.dataset.kind));
 });
@@ -9959,6 +10179,8 @@ document.querySelectorAll("#phone-lock-mode-toggle .period-btn").forEach((btn) =
 });
 document.getElementById("phone-lock-form").addEventListener("submit", async (e) => {
   e.preventDefault();
+  let minutes = null;
+  let untilTime = null;
   if (phoneLockPanelKind === "until") {
     const val = document.getElementById("phone-lock-until-input").value;
     const diff = untilTimeMinutesDiff(val);
@@ -9966,17 +10188,28 @@ document.getElementById("phone-lock-form").addEventListener("submit", async (e) 
       showToast("Choose a time within the next 12 hours");
       return;
     }
-    closePhoneLockPanel();
-    await startPhoneLock(null, phoneLockPanelMode, val);
-    return;
+    untilTime = val;
+  } else {
+    minutes = parseInt(document.getElementById("phone-lock-minutes").value, 10);
+    if (!minutes || minutes < 1 || minutes > 720) {
+      showToast("Enter a duration between 1 and 720 min");
+      return;
+    }
   }
-  const minutes = parseInt(document.getElementById("phone-lock-minutes").value, 10);
-  if (!minutes || minutes < 1 || minutes > 720) {
-    showToast("Enter a duration between 1 and 720 min");
-    return;
-  }
+  const target = deviceLockPanelTarget;
+  const mode = phoneLockPanelMode;
   closePhoneLockPanel();
-  await startPhoneLock(minutes, phoneLockPanelMode);
+  if (target === "both") {
+    await Promise.all([
+      startPhoneLock(minutes, mode, untilTime, { silentToast: true }),
+      startPcLock(minutes, mode, untilTime, { silentToast: true }),
+    ]);
+    showToast(untilTime ? `Phone & PC locked until ${untilTime}` : `Phone & PC locked for ${minutes} min`);
+  } else if (target === "pc") {
+    await startPcLock(minutes, mode, untilTime);
+  } else {
+    await startPhoneLock(minutes, mode, untilTime);
+  }
 });
 document.getElementById("todo-fab")?.addEventListener("click", () => {
   openTodoAddPanel();
