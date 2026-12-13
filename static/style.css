@@ -5631,3 +5631,26 @@ body.quick-open #tabbar {
   font-size: 15px;
   font-weight: 700;
 }
+
+
+/* ---------- 機能対称性整備 (2026-12-13) ---------- */
+.sleep-history-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.sleep-history-head h3 { margin: 14px 0 8px; }
+.sleep-add-form {
+  display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px;
+  padding: 10px 12px; margin-bottom: 10px;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
+}
+.sleep-add-form .goal-field { flex: 1 1 160px; min-width: 0; }
+.cal-week-allday-todo {
+  border-style: dashed;
+}
+.cal-week-allday-todo.done {
+  opacity: 0.55; text-decoration: line-through;
+}
+#mood-log-list li.clickable { cursor: pointer; }
+#mood-log-list li.clickable.active {
+  outline: 1px solid var(--accent); border-radius: 8px;
+}

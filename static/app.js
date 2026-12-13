@@ -33,7 +33,6 @@ window.addEventListener("popstate", (e) => {
 });
 
 document.getElementById("daily-min-banner").addEventListener("click", () => switchTab("tab-study"));
-document.getElementById("screen-budget-banner").addEventListener("click", () => switchTab("tab-study"));
 
 // Alt+数字でタブバーの並び順通りに切り替える(重複表示されているデスクトップ/モバイル navから
 // タブIDの並びだけ重複排除して使う)。2026-10-03にCtrl+数字から変更し、Drill・Stack・vocab-appと
@@ -500,6 +499,49 @@ function computeReschedule(t, kind) {
   return { due_date: formatLocalDate(base), due_time: String(base.getHours()).padStart(2, "0") + ":" + String(base.getMinutes()).padStart(2, "0") };
 }
 
+// ---------- ToDo 単一更新ハブ(app-design-rules §3.5、2026-12-13統一) ----------
+// ToDo一覧(allTodos)とカレンダー(calTodosCache)で同じToDoを別キャッシュで持っていたため、
+// 片側からの完了・スキップ・削除・編集がもう片側やScreen予算・Life Treeへ反映漏れしていた。
+// すべてのToDo変更はこのハブを通して両キャッシュ・全ビューへ一括反映する。
+function syncTodoInCaches(todoId, patch) {
+  let touched = false;
+  const applyPatch = (item) => {
+    if (typeof patch === "function") patch(item);
+    else Object.assign(item, patch);
+    touched = true;
+  };
+  const a = allTodos.find((x) => x.id === todoId);
+  if (a) applyPatch(a);
+  const c = calTodosCache.find((x) => x.id === todoId);
+  if (c && c !== a) applyPatch(c);
+  else if (!c && a && a.due_date) {
+    calTodosCache = [...calTodosCache, a];
+    touched = true;
+  }
+  if (c && !c.due_date) {
+    calTodosCache = calTodosCache.filter((x) => x.id !== todoId);
+    touched = true;
+  }
+  if (touched) {
+    renderTodos();
+    if (calMonthData.size || calTodosCache.length) renderCalendarView();
+  }
+}
+
+function afterTodoMutation({ recurrenceReload = false, refreshCalendar = false } = {}) {
+  loadTodoStats();
+  loadScreenBudget();
+  if (typeof loadLifeTree === "function" && document.querySelector('#tab-todo .todo-subpanel[data-sub="tree"]:not(.hidden)')) {
+    loadLifeTree();
+  }
+  if (recurrenceReload) {
+    loadTodos();
+    refreshCalTodos();
+  } else if (refreshCalendar) {
+    refreshCalTodos();
+  }
+}
+
 // 完了・スキップは相互排他(サーバー側の仕様に合わせる: [main.py](../main.py)の
 // toggle_todo/skip_todo参照)。楽観的に即時反映し、繰り返しToDoを完了/スキップした時だけ
 // (次回分が1件増えるため)裏でloadTodos()を呼んで拾う。それ以外は再取得しない。
@@ -513,46 +555,69 @@ async function toggleTodoDone(t) {
     return;
   }
   const prev = { done: t.done, completed_at: t.completed_at, skipped: t.skipped, skipped_at: t.skipped_at };
+  const nextDone = t.done ? 0 : 1;
+  const nextPatch = {
+    done: nextDone,
+    completed_at: nextDone ? new Date().toISOString() : null,
+    skipped: nextDone ? 0 : t.skipped,
+    skipped_at: nextDone ? null : t.skipped_at,
+  };
   await optimistic(
-    () => {
-      t.done = t.done ? 0 : 1;
-      t.completed_at = t.done ? new Date().toISOString() : null;
-      if (t.done) { t.skipped = 0; t.skipped_at = null; }
-      renderTodos();
-    },
-    () => { Object.assign(t, prev); renderTodos(); },
+    () => { syncTodoInCaches(t.id, nextPatch); },
+    () => { syncTodoInCaches(t.id, prev); },
     async () => {
       await api(`/api/todos/${t.id}/toggle`, { method: "POST" });
-      loadTodoStats();
-      if (t.recurrence && t.done) loadTodos();
+      afterTodoMutation({ recurrenceReload: !!(t.recurrence && nextDone) });
     },
   );
 }
 
 async function toggleTodoSkip(t) {
   const prev = { done: t.done, completed_at: t.completed_at, skipped: t.skipped, skipped_at: t.skipped_at };
+  const nextSkipped = t.skipped ? 0 : 1;
+  const nextPatch = {
+    skipped: nextSkipped,
+    skipped_at: nextSkipped ? new Date().toISOString() : null,
+    done: nextSkipped ? 0 : t.done,
+    completed_at: nextSkipped ? null : t.completed_at,
+  };
   await optimistic(
-    () => {
-      t.skipped = t.skipped ? 0 : 1;
-      t.skipped_at = t.skipped ? new Date().toISOString() : null;
-      if (t.skipped) { t.done = 0; t.completed_at = null; }
-      renderTodos();
-    },
-    () => { Object.assign(t, prev); renderTodos(); },
+    () => { syncTodoInCaches(t.id, nextPatch); },
+    () => { syncTodoInCaches(t.id, prev); },
     async () => {
       await api(`/api/todos/${t.id}/skip`, { method: "POST" });
-      loadTodoStats();
-      if (t.recurrence && t.skipped) loadTodos();
+      afterTodoMutation({ recurrenceReload: !!(t.recurrence && nextSkipped) });
     },
   );
 }
 
 function deleteTodo(t) {
-  const idx = allTodos.indexOf(t);
+  const todoId = t.id;
+  const allIdx = allTodos.findIndex((x) => x.id === todoId);
+  const allItem = allIdx !== -1 ? allTodos[allIdx] : null;
+  const calIdx = calTodosCache.findIndex((x) => x.id === todoId);
+  const calItem = calIdx !== -1 ? calTodosCache[calIdx] : null;
   undoableDelete(`Deleted "${t.title}"`, {
-    apply: () => { if (idx !== -1) allTodos.splice(idx, 1); renderTodos(); },
-    revert: () => { if (idx !== -1 && !allTodos.includes(t)) allTodos.splice(idx, 0, t); renderTodos(); },
-    commit: async () => { await api(`/api/todos/${t.id}`, { method: "DELETE" }); loadTodoStats(); },
+    apply: () => {
+      if (allItem) allTodos = allTodos.filter((x) => x.id !== todoId);
+      if (calItem) calTodosCache = calTodosCache.filter((x) => x.id !== todoId);
+      renderTodos();
+      if (calItem) renderCalendarView();
+    },
+    revert: () => {
+      if (allItem && !allTodos.some((x) => x.id === todoId)) {
+        allTodos.splice(Math.min(allIdx, allTodos.length), 0, allItem);
+      }
+      if (calItem && !calTodosCache.some((x) => x.id === todoId)) {
+        calTodosCache.splice(Math.min(calIdx, calTodosCache.length), 0, calItem);
+      }
+      renderTodos();
+      if (calItem) renderCalendarView();
+    },
+    commit: async () => {
+      await api(`/api/todos/${todoId}`, { method: "DELETE" });
+      afterTodoMutation();
+    },
   });
 }
 
@@ -622,11 +687,11 @@ async function rescheduleTodo(t, kind) {
   const { due_date, due_time } = computeReschedule(t, kind);
   const prev = { due_date: t.due_date, due_time: t.due_time };
   await optimistic(
-    () => { t.due_date = due_date; t.due_time = due_time; renderTodos(); },
-    () => { Object.assign(t, prev); renderTodos(); },
+    () => { syncTodoInCaches(t.id, { due_date, due_time }); },
+    () => { syncTodoInCaches(t.id, prev); },
     async () => {
       await api(`/api/todos/${t.id}/due`, { method: "PUT", body: JSON.stringify({ due_date, due_time }) });
-      loadCalendar();
+      afterTodoMutation({ refreshCalendar: true });
     },
   );
 }
@@ -991,19 +1056,31 @@ async function loadTodoStats() {
 // ---------- ToDoタブ横の「今日の予定」「今日の勉強時間」(PC幅のみ表示, 2026-09-27) ----------
 // PCではToDoが数件だと右側が空白だらけだったため、その日の行動に直結する情報で埋める。
 // 予定は「始めるきっかけ」、科目別の勉強時間は「やった分がすぐ見えるごほうび」として置く。
+let lastTodayScheduleEvents = [];
+
 async function loadTodayPanel() {
   const today = todayStr();
   const [y, m] = today.split("-").map(Number);
+  const renderEvents = (rows) => {
+    lastTodayScheduleEvents = rows.filter((e) => (e.occurrence_date || e.date) === today);
+    renderTodaySchedule(lastTodayScheduleEvents.filter((e) => !pendingEventDeleteIds.has(e.id)));
+  };
+  let latestDaily = null;
+  let latestProgress = null;
+  const tryRenderStudy = () => {
+    if (latestDaily !== null && latestProgress !== null) {
+      renderTodayStudy(latestDaily.filter((r) => r.d === today && r.total_minutes > 0), latestProgress);
+    }
+  };
   const [eventsRes, dailyRes, progressRes] = await Promise.allSettled([
-    api(`/api/events?year=${y}&month=${m}`),
-    api("/api/study-logs/daily"),
-    api("/api/study-logs/progress"),
+    apiCached(`/api/events?year=${y}&month=${m}`, renderEvents),
+    apiCached("/api/study-logs/daily", (rows) => { latestDaily = rows; tryRenderStudy(); }),
+    apiCached("/api/study-logs/progress", (p) => { latestProgress = p; tryRenderStudy(); }),
   ]);
-  renderTodaySchedule(eventsRes.status === "fulfilled" ? eventsRes.value.filter((e) => e.date === today) : null);
-  renderTodayStudy(
-    dailyRes.status === "fulfilled" ? dailyRes.value.filter((r) => r.d === today && r.total_minutes > 0) : null,
-    progressRes.status === "fulfilled" ? progressRes.value : null,
-  );
+  if (eventsRes.status === "rejected" && !lastTodayScheduleEvents.length) renderTodaySchedule(null);
+  if (dailyRes.status === "rejected" || progressRes.status === "rejected") {
+    if (latestDaily === null || latestProgress === null) renderTodayStudy(null, null);
+  }
 }
 
 function renderTodaySchedule(events) {
@@ -1282,14 +1359,21 @@ function renderCategoryItem(cat, list) {
         renderCategoryChips("event-category");
         renderCategoryChips("event-detail-category");
         renderQuickSubjects(allCategories);
+        renderTodos();
         renderCalendarView();
+        loadTodayPanel();
         try {
           await api(`/api/categories/${cat.id}`, { method: "PUT", body: JSON.stringify({ color }) });
+          loadStudyChart();
+          loadStudyLogList();
+          if (typeof loadOverview === "function") loadOverview();
         } catch (err) {
           cat.color = prev;
           if (prev) categoryColorMap[cat.name] = prev;
           colorDot.style.background = colorFor(cat.name);
+          renderTodos();
           renderCalendarView();
+          loadTodayPanel();
           showToast("Couldn't change color. Try again.");
         }
       });
@@ -1307,6 +1391,8 @@ function renderCategoryItem(cat, list) {
         method: "PUT",
         body: JSON.stringify({ counts_as_study: studyToggle.checked }),
       });
+      loadTodoStats();
+      loadScreenBudget();
     } catch (err) {
       cat.counts_as_study = prev;
       studyToggle.checked = !!prev;
@@ -1326,6 +1412,8 @@ function renderCategoryItem(cat, list) {
     try {
       await api(`/api/categories/${cat.id}`, { method: "PUT", body: JSON.stringify({ name: newName }) });
       loadTodos();
+      loadCalendar();
+      reloadStudyViews();
     } catch (err) {
       cat.name = oldName;
       showToast("Couldn't rename category. Try again.");
@@ -1383,6 +1471,16 @@ document.getElementById("settings-close").addEventListener("click", closeSetting
 settingsBackdrop.addEventListener("click", closeSettingsPanel);
 
 const RELEASES = [
+  {
+    id: "2026-12-13",
+    date: "13/12/2026",
+    title: "Cross-tab symmetry, bug fixes & unified controls",
+    items: [
+      "Unified ToDo updates across ToDo List, Calendar Day Detail, and Before Bed so completing, skipping, editing, or deleting always syncs immediately to Calendar, Screen Budget, and Life Tree",
+      "Added Complete and Start Timer actions to Edit Task, Show-on-calendar tasks & study marks to Calendar Week view, manual Sleep Log entry in Sleep > History, and Edit/Delete for past 14-day Mood logs",
+      "Unified Calendar Day Detail shortcuts (X, P, Shift+S, Delete on tasks), fixed Ctrl+Enter across panels and / search from ToDo > Tree, and fixed recurring events in Today's schedule and Mood chart clicks",
+    ],
+  },
   {
     id: "2026-11-20",
     date: "20/11/2026",
@@ -1611,9 +1709,14 @@ guardedSubmit(document.getElementById("todo-form"), async (e) => {
   allTodos = [tempTodo, ...allTodos];
   renderTodos();
   try {
-    await api("/api/todos", { method: "POST", body: JSON.stringify(payload) });
-    loadTodos();
-    if (due_date) refreshCalTodos();
+    const created = await api("/api/todos", { method: "POST", body: JSON.stringify(payload) });
+    if (created?.id != null) {
+      tempTodo.id = created.id;
+      if (due_date && !calTodosCache.includes(tempTodo)) calTodosCache = [...calTodosCache, tempTodo];
+      renderTodos();
+      renderCalendarView();
+    }
+    afterTodoMutation({ recurrenceReload: true });
   } catch (err) {
     allTodos = allTodos.filter((t) => t !== tempTodo);
     renderTodos();
@@ -1654,6 +1757,15 @@ function openTodoDetail(t) {
   document.getElementById("todo-detail-note").value = t.note || "";
   document.getElementById("todo-detail-status").textContent = "";
   document.getElementById("todo-detail-reschedule").classList.toggle("hidden", !canReschedule(t));
+  const completeBtn = document.getElementById("todo-detail-complete");
+  if (completeBtn) {
+    completeBtn.classList.toggle("hidden", isWorkoutTodo(t));
+    completeBtn.textContent = t.done ? "Mark undone" : "Complete";
+  }
+  const timerBtn = document.getElementById("todo-detail-timer");
+  if (timerBtn) {
+    timerBtn.classList.toggle("hidden", !!t.done || !!t.skipped || isWorkoutTodo(t));
+  }
   const skipBtn = document.getElementById("todo-detail-skip");
   skipBtn.classList.toggle("hidden", !!t.done);
   skipBtn.textContent = t.skipped ? "Unskip" : "Skip";
@@ -1680,6 +1792,20 @@ document.querySelectorAll("[data-detail-reschedule]").forEach((btn) => {
     closeTodoDetail();
     rescheduleTodo(t, btn.dataset.detailReschedule);
   });
+});
+
+document.getElementById("todo-detail-complete")?.addEventListener("click", () => {
+  const t = currentDetailTodo();
+  if (!t) return;
+  closeTodoDetail();
+  toggleTodoDone(t);
+});
+
+document.getElementById("todo-detail-timer")?.addEventListener("click", () => {
+  const t = currentDetailTodo();
+  if (!t) return;
+  closeTodoDetail();
+  openStartPanel(t.category || t.title, t.id);
 });
 
 document.getElementById("todo-detail-skip").addEventListener("click", () => {
@@ -1715,16 +1841,16 @@ guardedSubmit(document.getElementById("todo-detail-form"), async (e) => {
   if (!title) return;
   const payload = { title, category, priority, due_date, due_time, recurrence, notify_offset_minutes, note, show_on_calendar };
   const todoId = currentDetailTodoId;
-  const t = allTodos.find((x) => x.id === todoId);
+  const t = currentDetailTodo();
   const prev = t ? { ...t } : null;
   document.getElementById("todo-detail-status").textContent = "Saved";
   closeTodoDetail();
   await optimistic(
-    () => { if (t) { Object.assign(t, payload); renderTodos(); } },
-    () => { if (t && prev) { Object.assign(t, prev); renderTodos(); } },
+    () => { if (t) syncTodoInCaches(todoId, payload); },
+    () => { if (t && prev) syncTodoInCaches(todoId, prev); },
     async () => {
       await api(`/api/todos/${todoId}`, { method: "PUT", body: JSON.stringify(payload) });
-      loadCalendar();
+      afterTodoMutation({ refreshCalendar: true });
     },
   );
 });
@@ -2876,12 +3002,7 @@ async function flushPendingStudyLogs() {
   }
   if (sent) {
     showToast(`Synced ${sent} unsent study log(s)`);
-    loadStudySummary();
-    loadStudyLogList();
-    loadStudyChart();
-    loadActivityHeatmap();
-    loadGoalProgress();
-    loadTodayPanel();
+    reloadStudyViews();
   }
 }
 
@@ -3035,12 +3156,12 @@ async function finishSession(elapsedMinutes) {
   // サーバーの保存と再集計を待つと表示が変わるまで数秒〜十数秒かかるため、終えた分を手元の
   // 表示に先に足しておく。正しい数字はこの後の再読み込みで上書きされる(2026-09-29)
   const localApplyPromise = applyStudyLogLocally(pending).catch((err) => console.error("local apply failed", err));
-  if (todoId && confirm("Mark this task complete?")) {
-    const t = allTodos.find((x) => x.id === todoId);
+  if (todoId && !linkedTodo?.done && confirm("Mark this task complete?")) {
+    const t = allTodos.find((x) => x.id === todoId) || calTodosCache.find((x) => x.id === todoId);
     if (t) {
-      toggleTodoDone(t); // 内部で楽観的に即時反映+裏で保存(失敗時は自動でロールバック)
+      if (!t.done) toggleTodoDone(t); // 既に完了済みのタスクを反転して未完了に戻さない
     } else {
-      api(`/api/todos/${todoId}/toggle`, { method: "POST" }).then(() => { loadTodos(); loadTodoStats(); });
+      api(`/api/todos/${todoId}/toggle`, { method: "POST" }).then(() => { loadTodos(); afterTodoMutation({ refreshCalendar: true }); });
     }
   }
   await localApplyPromise;
@@ -3048,7 +3169,7 @@ async function finishSession(elapsedMinutes) {
   reloadStudyViews();
 }
 
-// 学習記録が増えた後に、それを使う表示をまとめて読み直す(finishSession・ほかの端末からの終了で共通)
+// 学習記録が増減した後に、それを使う全表示をまとめて読み直す(finishSession・他端末停止・削除・再送で共通)
 function reloadStudyViews() {
   loadStudySummary();
   loadStudyLogList();
@@ -3058,6 +3179,10 @@ function reloadStudyViews() {
   loadGoalProgress();
   loadScreenBudget(); // 学習分がスマホ利用予算のボーナスに反映されるため
   loadTodayPanel();
+  if (calMonthData.size) loadCalendar({ refreshTodayPanel: false });
+  if (typeof loadOverview === "function" && document.querySelector('#tab-study .study-subpanel[data-sub="scores"]:not(.hidden)')) {
+    loadOverview();
+  }
 }
 
 // alert()/vibrate() only reach the user while this tab is focused; a background tab or locked
@@ -4626,13 +4751,23 @@ function formatMoodEntryHtml(e) {
   return `${kindIcon}${time} · ${escapeHtml(String(e.score))}${labels.length ? ` · ${labels.join(", ")}` : ""}`;
 }
 
+function formatMoodEntryLine(e) {
+  const time = (e.logged_at || "").slice(11, 16);
+  const labels = moodEntryLabels(e);
+  return `${time} · ${e.score}${labels.length ? ` · ${labels.join(", ")}` : ""}`;
+}
+
 function renderMoodChips(logs) {
   const today = todayStr();
   const todays = logs.filter((r) => r.date === today).slice().reverse();
   document.getElementById("mood-today-status").textContent = todays.length ? `${todays.length} today` : "Not recorded";
   const el = document.getElementById("mood-today-list");
+  const editingLog = moodEditingId != null ? logs.find((e) => e.id === moodEditingId) : null;
+  const editLabel = editingLog
+    ? `${editingLog.date === today ? "" : `${editingLog.date.slice(5)} `}${(editingLog.logged_at || "").slice(11, 16)}`
+    : "";
   const editing = moodEditingId != null ? `<div class="mood-edit-bar"><span class="meta">Editing ${escapeHtml(
-    (todays.find((e) => e.id === moodEditingId)?.logged_at || "").slice(11, 16)
+    editLabel
   )}</span><button type="button" class="link-btn" data-act="delete">Delete</button><button type="button" class="link-btn" data-act="new">+ New</button></div>` : "";
   el.innerHTML =
     editing +
@@ -4735,7 +4870,25 @@ function renderMoodPanel(o) {
   renderMoodChart(dates, dates.map((d) => daily[d] || null), entriesByDate);
 }
 
-// PC版のDaily log(mood-log-list)用。直近14日分の個別エントリを新しい順に並べる。
+// PC版のDaily log(mood-log-list)用。直近14日分の個別エントリを新しい順に並べ、過去分も編集・削除できる(2026-12-13)
+function deleteMoodLogById(id) {
+  const before = lastMoodOverview;
+  if (moodEditingId === id) {
+    moodEditingId = null;
+    moodTabPicker.reset();
+  }
+  undoableDelete("Deleted mood log", {
+    apply: () => {
+      if (before) renderMoodPanel({ ...before, logs: before.logs.filter((l) => l.id !== id) });
+    },
+    revert: () => loadMoodPanel(),
+    commit: async () => {
+      await api(`/api/mood-logs/${id}`, { method: "DELETE" });
+      loadMoodPanel();
+    },
+  });
+}
+
 function renderMoodLogList(rows) {
   const list = document.getElementById("mood-log-list");
   if (!list) return;
@@ -4750,16 +4903,36 @@ function renderMoodLogList(rows) {
       const time = (e.logged_at || "").slice(11, 16);
       const kindIcon = MOOD_KIND_ICON[e.kind] ? `${MOOD_KIND_ICON[e.kind]} ` : "";
       const detail = moodEntryLabels(e).map(escapeHtml).join(", ") || "-";
-      return `<li>
+      const activeCls = e.id != null && e.id === moodEditingId ? " active" : "";
+      return `<li class="${e.id != null ? "clickable" : ""}${activeCls}" data-mood-id="${e.id ?? ""}">
         <span class="log-info">
           <span class="log-subject">${kindIcon}${e.date.slice(5)} ${time}</span>
           <span class="log-time">${detail}</span>
         </span>
         <span class="log-duration">${e.score}/10</span>
+        ${e.id == null ? "" : `<button type="button" class="delete-btn" data-mood-del="${e.id}" title="Delete">×</button>`}
       </li>`;
     })
     .join("");
 }
+
+document.getElementById("mood-log-list")?.addEventListener("click", (ev) => {
+  const delBtn = ev.target.closest("[data-mood-del]");
+  if (delBtn) {
+    ev.stopPropagation();
+    deleteMoodLogById(Number(delBtn.dataset.moodDel));
+    return;
+  }
+  const li = ev.target.closest("li[data-mood-id]");
+  if (!li || !li.dataset.moodId) return;
+  const log = lastMoodOverview?.logs.find((l) => String(l.id) === li.dataset.moodId);
+  if (!log) return;
+  moodEditingId = log.id;
+  moodTabPicker.edit(log);
+  renderMoodChips(lastMoodOverview.logs);
+  renderMoodLogList(lastMoodOverview.logs);
+  document.getElementById("mood-tab-picker")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+});
 
 async function loadMoodPanel() {
   // 記録・平均・ボタン別・低調な日を1本で取る(2026-10-03、以前は4本に分かれていた)
@@ -5102,6 +5275,7 @@ guardedSubmit(document.getElementById("goal-minutes-form"), async (e) => {
   try {
     await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
     loadGoalProgress();
+    loadTodayPanel();
     setGoalEditing(false);
   } catch (err) {
     showToast("Couldn't save goals. Try again.");
@@ -5208,12 +5382,7 @@ function renderStudyLogList(logs) {
         revert: () => loadStudyLogList(),
         commit: async () => {
           await api(`/api/study-logs/${l.id}`, { method: "DELETE" });
-          loadStudySummary();
-          loadStudyChart();
-          loadActivityHeatmap();
-          loadHourlyChart();
-          loadGoalProgress();
-          loadScreenBudget();
+          reloadStudyViews();
         },
       });
     });
@@ -6039,7 +6208,10 @@ async function loadStudyTriggerStats() {
 }
 
 async function loadActivationList() {
-  const logs = await api("/api/activation-logs?limit=30");
+  await apiCached("/api/activation-logs?limit=30", renderActivationList);
+}
+
+function renderActivationList(logs) {
   const list = document.getElementById("activation-list");
   list.innerHTML = "";
   updateActivationListHeader(logs.length);
@@ -6650,13 +6822,54 @@ async function wakeUp() {
 async function loadSleepPanel() {
   // 30晩ぶんのグラフを描くため、昼寝などで1晩に2件ある分も見込んで多めに取る。
   // 数字(平均など)は昼寝・押し忘れを外す必要があり、記録の種類(kind)を見ながら手元で計算する
-  const [logs, settings] = await Promise.all([api("/api/sleep-logs?limit=60"), api("/api/settings")]);
-  const nights = sleepNightsInRange(logs);
-  renderSleepStats(logs, nights);
-  renderSleepChart(nights);
-  renderSleepLogList(logs.slice(0, 30));
-  document.getElementById("sleep-lock-until-input").value = settings.sleep_lock_until;
+  const renderLogs = (logs) => {
+    const nights = sleepNightsInRange(logs);
+    renderSleepStats(logs, nights);
+    renderSleepChart(nights);
+    renderSleepLogList(logs.slice(0, 30));
+  };
+  await Promise.all([
+    apiCached("/api/sleep-logs?limit=60", renderLogs),
+    apiCached("/api/settings", (settings) => {
+      if (settings?.sleep_lock_until) {
+        document.getElementById("sleep-lock-until-input").value = settings.sleep_lock_until;
+      }
+    }),
+  ]);
 }
+
+document.getElementById("sleep-add-toggle")?.addEventListener("click", () => {
+  const form = document.getElementById("sleep-add-form");
+  if (!form) return;
+  const opening = form.classList.toggle("hidden") === false;
+  if (opening) {
+    const now = new Date();
+    const bed = new Date(now.getTime() - 7.5 * 3600000);
+    document.getElementById("sleep-add-bedtime").value = toDatetimeLocalValue(toLocalTimestamp(bed));
+    document.getElementById("sleep-add-wake").value = toDatetimeLocalValue(toLocalTimestamp(now));
+  }
+});
+
+guardedSubmit(document.getElementById("sleep-add-form"), async () => {
+  const bedVal = document.getElementById("sleep-add-bedtime").value;
+  const wakeVal = document.getElementById("sleep-add-wake").value;
+  const bedtime_at = fromDatetimeLocalValue(bedVal);
+  const wake_at = fromDatetimeLocalValue(wakeVal);
+  if (!bedtime_at || !wake_at) return;
+  if (wake_at <= bedtime_at) {
+    showToast("Wake time must be after bedtime");
+    return;
+  }
+  try {
+    await api("/api/sleep-logs", { method: "POST", body: JSON.stringify({ bedtime_at, wake_at }) });
+    document.getElementById("sleep-add-form").classList.add("hidden");
+    showToast("Added sleep log");
+    loadSleepActive();
+    loadSleepPanel();
+  } catch (err) {
+    showToast("Couldn't save sleep log. Try again.");
+  }
+});
 
 guardedSubmit(document.getElementById("sleep-lock-form"), async () => {
   const value = document.getElementById("sleep-lock-until-input").value;
@@ -6882,6 +7095,7 @@ function renderSleepLogList(logs) {
         commit: async () => {
           await api(`/api/sleep-logs/${l.id}`, { method: "DELETE" });
           loadSleepActive();
+          loadSleepPanel();
         },
       });
     });
@@ -6908,7 +7122,7 @@ function toggleBedtimeCarryoverEmpty() {
 async function renderBedtimeCarryoverList() {
   const todos = await api("/api/todos?recent_days=7");
   const today = todayStr();
-  const carryover = todos.filter((t) => !t.done && t.due_date === today);
+  const carryover = todos.filter((t) => !t.done && !t.skipped && t.due_date === today);
   const list = document.getElementById("bedtime-carryover-list");
   list.innerHTML = "";
   carryover.forEach((t) => {
@@ -6924,14 +7138,16 @@ async function renderBedtimeCarryoverList() {
     li.querySelector('[data-action="tomorrow"]').addEventListener("click", async () => {
       li.remove();
       toggleBedtimeCarryoverEmpty();
+      const nextDue = addDaysToDate(t.due_date, 1);
+      syncTodoInCaches(t.id, { due_date: nextDue });
       try {
         await api(`/api/todos/${t.id}/due`, {
           method: "PUT",
-          body: JSON.stringify({ due_date: addDaysToDate(t.due_date, 1), due_time: t.due_time || null }),
+          body: JSON.stringify({ due_date: nextDue, due_time: t.due_time || null }),
         });
-        loadTodos();
-        loadCalendar();
+        afterTodoMutation({ refreshCalendar: true });
       } catch (err) {
+        syncTodoInCaches(t.id, { due_date: t.due_date });
         list.appendChild(li);
         toggleBedtimeCarryoverEmpty();
         showToast(`Couldn't update "${t.title}". Try again.`);
@@ -6942,14 +7158,9 @@ async function renderBedtimeCarryoverList() {
       toggleBedtimeCarryoverEmpty();
     });
     li.querySelector('[data-action="delete"]').addEventListener("click", () => {
-      undoableDelete(`Deleted "${t.title}"`, {
-        apply: () => { li.remove(); toggleBedtimeCarryoverEmpty(); },
-        revert: () => { list.appendChild(li); toggleBedtimeCarryoverEmpty(); },
-        commit: async () => {
-          await api(`/api/todos/${t.id}`, { method: "DELETE" });
-          loadTodos();
-        },
-      });
+      li.remove();
+      toggleBedtimeCarryoverEmpty();
+      deleteTodo(t);
     });
     list.appendChild(li);
   });
@@ -7006,7 +7217,7 @@ guardedSubmit(document.getElementById("bedtime-sabori-form"), async (e) => {
       method: "PUT",
       body: JSON.stringify({ returned_at: at }),
     });
-    loadActivationList();
+    refreshActivation();
   } catch (err) {
     li.remove();
     showToast("Couldn't save record. Try again.");
@@ -7661,10 +7872,12 @@ function renderWeekTimeGrid() {
         if (i === 0) classes.push("sun");
         if (d === today) classes.push("today");
         if (d === selectedCalDate) classes.push("selected");
+        const study = calStudyTotalsCache.get(d);
+        const minMark = study?.min_reached ? `<span class="cal-min-mark" title="Daily minimum reached (${study.minutes} min)">${ICONS.check}</span>` : "";
         return `
           <div class="${classes.join(" ")}" data-date="${d}">
             <span class="cal-week-day-name">${weekdayNames[i]}</span>
-            <span class="cal-week-day-num">${Number(d.slice(8, 10))}</span>
+            <span class="cal-week-day-num">${Number(d.slice(8, 10))}${minMark}</span>
           </div>
         `;
       })
@@ -7734,11 +7947,14 @@ function renderWeekTimeGrid() {
   scrollBox.scrollTop = Math.max((scrollToMinutes / 60) * CAL_HOUR_HEIGHT - 80, 0);
 }
 
-// 終日の予定は時刻の格子に置けないので、曜日ヘッダーのすぐ下に帯で並べる
+// 終日の予定と「Show on calendar」ONのToDoは時刻の格子に置けないので、曜日ヘッダーのすぐ下に帯で並べる
 function renderWeekAllDayLane(days) {
   const lane = document.getElementById("cal-week-allday");
-  const byDay = days.map((d) => calEventsCache.filter((e) => e.occurrence_date === d && !e.start_time));
-  if (!byDay.some((list) => list.length)) {
+  const byDay = days.map((d) => ({
+    events: calEventsCache.filter((e) => e.occurrence_date === d && !e.start_time),
+    todos: calGridTodos(d),
+  }));
+  if (!byDay.some((g) => g.events.length || g.todos.length)) {
     lane.classList.add("hidden");
     lane.innerHTML = "";
     return;
@@ -7747,14 +7963,30 @@ function renderWeekAllDayLane(days) {
   lane.innerHTML =
     `<span class="cal-week-allday-label">All day</span>` +
     byDay
-      .map((list) => `<div class="cal-week-allday-cell">${list
-        .map((ev) => `<button type="button" class="cal-week-allday-item" data-id="${ev.id}" style="--c:${eventColor(ev)}">${escapeHtml(ev.title)}</button>`)
-        .join("")}</div>`)
+      .map(
+        (g) =>
+          `<div class="cal-week-allday-cell">${g.events
+            .map(
+              (ev) =>
+                `<button type="button" class="cal-week-allday-item" data-kind="event" data-id="${ev.id}" style="--c:${eventColor(ev)}">${escapeHtml(ev.title)}</button>`,
+            )
+            .join("")}${g.todos
+            .map(
+              (t) =>
+                `<button type="button" class="cal-week-allday-item cal-week-allday-todo${t.done ? " done" : ""}" data-kind="todo" data-id="${t.id}" style="--c:${colorFor(t.category)}">${escapeHtml(t.title)}</button>`,
+            )
+            .join("")}</div>`,
+      )
       .join("");
   lane.querySelectorAll(".cal-week-allday-item").forEach((el) => {
     el.addEventListener("click", () => {
-      const ev = calEventsCache.find((e) => String(e.id) === el.dataset.id);
-      if (ev) openEventDetail(ev);
+      if (el.dataset.kind === "todo") {
+        const t = calTodosCache.find((x) => String(x.id) === el.dataset.id) || allTodos.find((x) => String(x.id) === el.dataset.id);
+        if (t) openTodoDetail(t);
+      } else {
+        const ev = calEventsCache.find((e) => String(e.id) === el.dataset.id);
+        if (ev) openEventDetail(ev);
+      }
     });
   });
 }
@@ -7828,37 +8060,20 @@ function renderCalDayDetail() {
       <span class="cal-todo-title">${escapeHtml(t.title)}</span>
       <span class="meta">${t.skipped ? "Skipped" : t.due_time || ""}</span>
     `;
-    li.querySelector("input").addEventListener("click", async (e) => {
+    li.querySelector("input").addEventListener("click", (e) => {
       e.stopPropagation();
-      // ワークアウトのToDoは、ここでも手では済みにしない(toggleTodoDoneと同じ扱い)
       if (isWorkoutTodo(t)) {
         e.preventDefault();
         if (t.done) showToast("Checked automatically from your Workout log");
         else openWorkoutApp();
         return;
       }
-      const checkbox = e.currentTarget;
-      const prevDone = t.done;
-      t.done = t.done ? 0 : 1;
-      li.classList.toggle("done", !!t.done);
-      checkbox.checked = !!t.done;
-      renderCalGrid();
-      try {
-        await api(`/api/todos/${t.id}/toggle`, { method: "POST" });
-        loadTodos();
-        loadTodoStats();
-        refreshCalTodos();
-      } catch (err) {
-        t.done = prevDone;
-        li.classList.toggle("done", !!t.done);
-        checkbox.checked = !!t.done;
-        renderCalGrid();
-        showToast("Couldn't save. Check your connection and try again.");
-      }
+      toggleTodoDone(t);
     });
     li.addEventListener("click", () => {
       if (t.id != null) openTodoDetail(t);
     });
+    li.calTodo = t;
     todoList.appendChild(li);
   });
 
@@ -8268,14 +8483,20 @@ async function submitQuickTask() {
   const title = document.getElementById("event-title").value.trim();
   const due_date = document.getElementById("event-date").value || null;
   if (!title || !due_date) return;
+  const due_time = document.getElementById("event-start-time").value || null;
+  const notifyVal = document.getElementById("quick-task-notify")?.value ?? "";
+  const notify_offset_minutes = due_time && notifyVal !== "" ? parseInt(notifyVal, 10) : null;
+  const recurrence = selectedEventRecurrenceDays.size
+    ? WEEKDAY_ORDER.filter((d) => selectedEventRecurrenceDays.has(d)).join(",")
+    : null;
   const payload = {
     title,
     category: document.getElementById("event-category").value || null,
     priority: document.getElementById("quick-task-priority").value,
     due_date,
-    due_time: document.getElementById("event-start-time").value || null,
-    recurrence: null,
-    notify_offset_minutes: null,
+    due_time,
+    recurrence,
+    notify_offset_minutes,
     note: document.getElementById("event-note").value.trim() || null,
     show_on_calendar: document.getElementById("quick-task-show-cal").checked,
   };
@@ -8286,9 +8507,14 @@ async function submitQuickTask() {
   renderTodos();
   renderCalendarView();
   try {
-    await api("/api/todos", { method: "POST", body: JSON.stringify(payload) });
-    loadTodos();
-    refreshCalTodos();
+    const created = await api("/api/todos", { method: "POST", body: JSON.stringify(payload) });
+    if (created?.id != null) {
+      tempTodo.id = created.id;
+      if (due_date && !calTodosCache.includes(tempTodo)) calTodosCache = [...calTodosCache, tempTodo];
+      renderTodos();
+      renderCalendarView();
+    }
+    afterTodoMutation({ recurrenceReload: true });
   } catch (err) {
     allTodos = allTodos.filter((t) => t !== tempTodo);
     calTodosCache = calTodosCache.filter((t) => t !== tempTodo);
@@ -8585,10 +8811,12 @@ document.getElementById("cal-copy-week-btn").addEventListener("click", () => {
 // ---------- event detail panel ----------
 
 let currentDetailEventId = null;
+let currentDetailEventObj = null;
 
 function openEventDetail(ev) {
   if (ev.id == null) return; // 追加直後の仮の予定(applyEventLocally)。サーバーのidが届くまで開かせない
   currentDetailEventId = ev.id;
+  currentDetailEventObj = ev;
   document.getElementById("event-detail-title").value = ev.title;
   document.getElementById("event-detail-category").value = ev.category || "";
   document.getElementById("event-detail-date").value = ev.date;
@@ -8624,6 +8852,7 @@ function closeEventDetail() {
   document.getElementById("event-detail-panel").classList.add("hidden");
   document.getElementById("event-detail-backdrop").classList.add("hidden");
   currentDetailEventId = null;
+  currentDetailEventObj = null;
 }
 
 document.getElementById("event-detail-close").addEventListener("click", closeEventDetail);
@@ -8632,7 +8861,10 @@ document.getElementById("event-detail-backdrop").addEventListener("click", close
 // 以前はカレンダーの一覧の×から消していた(2026-10-02にここへ移した)。Undoの仕組みはそのまま
 document.getElementById("event-detail-delete").addEventListener("click", () => {
   const eventId = currentDetailEventId;
-  const ev = [...calMonthData.values()].flatMap((d) => d.events).find((x) => x.id === eventId);
+  const ev =
+    [...calMonthData.values()].flatMap((d) => d.events).find((x) => x.id === eventId) ||
+    lastTodayScheduleEvents.find((x) => x.id === eventId) ||
+    currentDetailEventObj;
   if (!ev) return;
   if (ev.recurrence && !confirm("This is a recurring event. Delete the entire series?")) return;
   closeEventDetail();
@@ -8643,20 +8875,28 @@ document.getElementById("event-detail-delete").addEventListener("click", () => {
 function deleteEventWithUndo(ev, { confirmed = false } = {}) {
   if (ev.id == null) return;
   if (!confirmed && ev.recurrence && !confirm("This is a recurring event. Delete the entire series?")) return;
+  const redrawTodaySchedule = () => {
+    if (lastTodayScheduleEvents.length) {
+      renderTodaySchedule(lastTodayScheduleEvents.filter((e) => !pendingEventDeleteIds.has(e.id)));
+    }
+  };
   undoableDelete(`Deleted "${ev.title}"`, {
     apply: () => {
       pendingEventDeleteIds.add(ev.id);
       renderCalendarView();
+      redrawTodaySchedule();
     },
     revert: () => {
       pendingEventDeleteIds.delete(ev.id);
       loadCalendar();
+      redrawTodaySchedule();
     },
     commit: async () => {
       await api(`/api/events/${ev.id}`, { method: "DELETE" });
       await loadCalendar().catch((err) => console.error("calendar reload failed:", err)); // 削除自体は成功しているので「失敗」扱いにしない
       pendingEventDeleteIds.delete(ev.id);
       renderCalendarView();
+      loadTodayPanel();
     },
   });
 }
@@ -9578,24 +9818,6 @@ function generateLockId() {
   return `lock-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function triggerAndroidLocalPhoneLock(lockId, mode, minutes, untilTime) {
-  if (!/Android/i.test(navigator.userAgent || "")) return;
-  try {
-    const params = new URLSearchParams({ mode: mode === "study" ? "study" : "strict", lock_id: lockId });
-    if (untilTime) params.set("until", untilTime);
-    else if (minutes) params.set("minutes", String(minutes));
-    const url = `jpblocker://phone-lock?${params.toString()}`;
-    const a = document.createElement("a");
-    a.href = url;
-    a.style.display = "none";
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(() => a.remove(), 500);
-  } catch {
-    // Utility未インストール等の場合でもサーバー側保存は継続
-  }
-}
-
 async function startPhoneLock(minutes, mode, untilTime = null) {
   const lockId = generateLockId();
   const normalizedMode = mode === "study" ? "study" : "strict";
@@ -10033,6 +10255,13 @@ function handleCalendarKey(e) {
       openEventAddPanel({ kind: "task" });
       return true;
     }
+    if (key === "s" && calKbIndex !== -1) {
+      const todo = calDayRows()[calKbIndex]?.calTodo;
+      if (todo) {
+        toggleTodoSkip(todo);
+        return true;
+      }
+    }
     return false;
   }
   if (e.key === "ArrowUp" || e.key === "ArrowDown") {
@@ -10047,10 +10276,24 @@ function handleCalendarKey(e) {
     return true;
   }
   if (e.key === "Delete" && calKbIndex !== -1) {
-    const ev = calDayRows()[calKbIndex]?.calEvent;
-    if (!ev) return false; // ToDoの行はToDoタブ側で消す(ここのデータはカレンダー用の別キャッシュのため)
-    deleteEventWithUndo(ev);
-    return true;
+    const row = calDayRows()[calKbIndex];
+    if (row?.calEvent) {
+      deleteEventWithUndo(row.calEvent);
+      return true;
+    }
+    if (row?.calTodo) {
+      deleteTodo(row.calTodo);
+      return true;
+    }
+    return false;
+  }
+  if (calKbIndex !== -1 && (key === "x" || key === "p")) {
+    const todo = calDayRows()[calKbIndex]?.calTodo;
+    if (todo) {
+      if (key === "x") toggleTodoDone(todo);
+      else if (key === "p" && !isWorkoutTodo(todo)) openStartPanel(todo.category || todo.title, todo.id);
+      return true;
+    }
   }
   if (e.key === "ArrowLeft" || key === "k") calGoPrev();
   else if (e.key === "ArrowRight" || key === "j") calGoNext();
@@ -10116,10 +10359,27 @@ document.addEventListener("keydown", (e) => {
       moodPicker.finish();
       return;
     }
-    const form = e.target.closest?.(".add-panel form") || visiblePanels().at(-1)?.querySelector("form:not(.mood-other-form)");
+    const topPanel = visiblePanels().at(-1);
+    const closestForm = e.target.closest?.(".add-panel form");
+    const form =
+      (closestForm && !closestForm.closest(".hidden") ? closestForm : null) ||
+      (topPanel && [...topPanel.querySelectorAll("form:not(.mood-other-form)")].find((f) => !f.closest(".hidden")));
     if (form) {
       e.preventDefault();
       form.requestSubmit();
+    } else if (topPanel) {
+      const primaryActionByPanel = {
+        "start-panel": "start-begin-btn",
+        "wake-mood-panel": "wake-mood-save",
+        "return-panel": "return-done-btn",
+        "copyweek-panel": "copyweek-commit",
+      };
+      const btnId = primaryActionByPanel[topPanel.id];
+      const btn = btnId ? document.getElementById(btnId) : null;
+      if (btn && !btn.classList.contains("hidden") && !btn.disabled) {
+        e.preventDefault();
+        btn.click();
+      }
     } else if (isFocusOverlayShown()) {
       // タイマー画面のSave and stop(2026-10-06)。最小化中は誤って止めないよう効かせない
       e.preventDefault();
@@ -10226,6 +10486,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "/") {
     e.preventDefault();
     if (activeTabId() !== "tab-todo") switchTab("tab-todo");
+    if (typeof switchTodoSubtab === "function") switchTodoSubtab("list");
     document.getElementById("todo-search").focus();
     return;
   }

@@ -297,6 +297,8 @@
       <button type="button" class="quick-date-btn" data-detail-reschedule="tomorrow">Tomorrow</button>
     </div>
     <div class="todo-detail-actions">
+      <button type="button" id="todo-detail-complete" class="secondary">Complete</button>
+      <button type="button" id="todo-detail-timer" class="secondary">Start timer</button>
       <button type="button" id="todo-detail-skip" class="secondary">Skip</button>
       <button type="button" id="todo-detail-delete" class="danger-outline">Delete</button>
     </div>
@@ -720,7 +722,17 @@
       <button type="submit">Save</button>
     </form>
     <p class="meta">While you're asleep, your phone stays locked until this time.</p>
-    <h3 id="sleep-log-header">History</h3>
+    <div class="sleep-history-head">
+      <h3 id="sleep-log-header">History</h3>
+      <button type="button" id="sleep-add-toggle" class="link-btn">+ Add sleep</button>
+    </div>
+    <form id="sleep-add-form" class="sleep-add-form hidden">
+      <label class="goal-field"><span>Bedtime</span>
+        <input type="datetime-local" id="sleep-add-bedtime" required></label>
+      <label class="goal-field"><span>Wake up</span>
+        <input type="datetime-local" id="sleep-add-wake" required></label>
+      <button type="submit">Add</button>
+    </form>
     <ul id="sleep-log-list" class="list"></ul>
     </div>
     </div>
@@ -864,20 +876,6 @@
               <option value="30">Notify 30 min before</option>
               <option value="60">Notify 1 hr before</option>
             </select>
-            <div class="due-row">
-              <button type="button" class="quick-date-btn" data-recur-preset="daily">Daily</button>
-              <button type="button" class="quick-date-btn" data-recur-preset="weekdays">Weekdays</button>
-              <button type="button" class="quick-date-btn" data-recur-preset="clear">Clear</button>
-            </div>
-            <div class="weekday-picker" id="event-recurrence-picker">
-              <button type="button" class="weekday-btn" data-day="mon">Mon</button>
-              <button type="button" class="weekday-btn" data-day="tue">Tue</button>
-              <button type="button" class="weekday-btn" data-day="wed">Wed</button>
-              <button type="button" class="weekday-btn" data-day="thu">Thu</button>
-              <button type="button" class="weekday-btn" data-day="fri">Fri</button>
-              <button type="button" class="weekday-btn" data-day="sat">Sat</button>
-              <button type="button" class="weekday-btn" data-day="sun">Sun</button>
-            </div>
             <input type="date" id="event-recurrence-until" placeholder="Recurrence end date (optional)">
           </div>
           <div class="task-only">
@@ -886,7 +884,28 @@
               <option value="medium" selected>Priority: Medium</option>
               <option value="low">Priority: Low</option>
             </select>
+            <select id="quick-task-notify">
+              <option value="">No notification</option>
+              <option value="0">Notify at time</option>
+              <option value="10">Notify 10 min before</option>
+              <option value="30">Notify 30 min before</option>
+              <option value="60">Notify 1 hr before</option>
+            </select>
             <label class="checkbox-label"><input type="checkbox" id="quick-task-show-cal" checked> Show on calendar</label>
+          </div>
+          <div class="due-row">
+            <button type="button" class="quick-date-btn" data-recur-preset="daily">Daily</button>
+            <button type="button" class="quick-date-btn" data-recur-preset="weekdays">Weekdays</button>
+            <button type="button" class="quick-date-btn" data-recur-preset="clear">Clear</button>
+          </div>
+          <div class="weekday-picker" id="event-recurrence-picker">
+            <button type="button" class="weekday-btn" data-day="sun">Sun</button>
+            <button type="button" class="weekday-btn" data-day="mon">Mon</button>
+            <button type="button" class="weekday-btn" data-day="tue">Tue</button>
+            <button type="button" class="weekday-btn" data-day="wed">Wed</button>
+            <button type="button" class="weekday-btn" data-day="thu">Thu</button>
+            <button type="button" class="weekday-btn" data-day="fri">Fri</button>
+            <button type="button" class="weekday-btn" data-day="sat">Sat</button>
           </div>
           <textarea id="event-note" rows="3" placeholder="Note (optional)"></textarea>
         </div>
@@ -936,13 +955,13 @@
         <button type="button" class="quick-date-btn" data-recur-preset="clear">Clear</button>
       </div>
       <div class="weekday-picker" id="event-detail-recurrence-picker">
+        <button type="button" class="weekday-btn" data-day="sun">Sun</button>
         <button type="button" class="weekday-btn" data-day="mon">Mon</button>
         <button type="button" class="weekday-btn" data-day="tue">Tue</button>
         <button type="button" class="weekday-btn" data-day="wed">Wed</button>
         <button type="button" class="weekday-btn" data-day="thu">Thu</button>
         <button type="button" class="weekday-btn" data-day="fri">Fri</button>
         <button type="button" class="weekday-btn" data-day="sat">Sat</button>
-        <button type="button" class="weekday-btn" data-day="sun">Sun</button>
       </div>
       <input type="date" id="event-detail-recurrence-until" placeholder="Recurrence end date (optional)">
       <textarea id="event-detail-note" rows="3" placeholder="Note (optional)"></textarea>
@@ -1385,9 +1404,10 @@
     <tr><td><kbd>Shift</kbd>+<kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd></td><td>Move the selected day (±1 day / ±1 week)</td></tr>
     <tr><td><kbd>N</kbd> / <kbd>Shift</kbd>+<kbd>N</kbd></td><td>New event / new task on the selected day</td></tr>
     <tr><td><kbd>↑</kbd> / <kbd>↓</kbd> then <kbd>Enter</kbd></td><td>Pick an event / task of the selected day and open it</td></tr>
-    <tr><td><kbd>Delete</kbd></td><td>Delete the picked event</td></tr>
+    <tr><td><kbd>Delete</kbd></td><td>Delete the picked event or task</td></tr>
+    <tr><td><kbd>X</kbd> / <kbd>P</kbd> / <kbd>Shift</kbd>+<kbd>S</kbd></td><td>Complete / timer / skip the picked task</td></tr>
     <tr><th colspan="2">Study / Mood</th></tr>
-    <tr><td><kbd>[</kbd> / <kbd>]</kbd></td><td>Previous / next sub-tab (List · Tree, Log · Scores · Insights · Screen, Mood · Slacking · Sleep)</td></tr>
+    <tr><td><kbd>[</kbd> / <kbd>]</kbd></td><td>Previous / next sub-tab (List · Tree, Log · Scores · Insights · Screen, Mood · Slacking · Sleep · Workout)</td></tr>
     <tr><td><kbd>←</kbd> / <kbd>→</kbd> (Study › Screen)</td><td>Previous / next day</td></tr>
     <tr><td><kbd>T</kbd> (Study › Screen)</td><td>Jump to today</td></tr>
     <tr><td><kbd>1</kbd>–<kbd>9</kbd> / <kbd>0</kbd></td><td>Log mood (Mood tab and mood questions; <kbd>0</kbd> = 10), then <kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> + <kbd>Enter</kbd> to pick tags, <kbd>Ctrl</kbd>+<kbd>Enter</kbd> = Done (saves)</td></tr>
