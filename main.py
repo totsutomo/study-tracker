@@ -247,6 +247,8 @@ class SessionActiveSync(BaseModel):
 class SessionPauseSync(BaseModel):
     paused: bool
     elapsed_ms: int  # currentElapsedMs() at the moment of the pause/resume click
+    # 古いタブのリトライが別セッションを上書きしないよう、照合用に任意で受け取る(2026-12-16)
+    session_id: str | None = None
 
 
 class SessionRemoteEnd(BaseModel):
@@ -4972,9 +4974,16 @@ def _history_session_ended(conn, session_id: str | None, saved: bool = False) ->
     if not session_id:
         return
     now = nz_now_naive().isoformat(sep=" ", timespec="seconds")
+    # 開始(active:true)より先に終了(active:false)が届いた場合でも終了済みの印を残し、
+    # 後から遅れて届く開始リトライでセッションが復活しないようにする(started_at==ended_atなので
+    # 破棄セッション集計には3分未満として数えられない、2026-12-16)
     conn.execute(
-        "UPDATE session_history SET ended_at = COALESCE(ended_at, ?), saved = MAX(saved, ?) WHERE session_id = ?",
-        (now, 1 if saved else 0, session_id),
+        "INSERT INTO session_history (session_id, subject, device, started_at, ended_at, saved) "
+        "VALUES (?, '', '', ?, ?, ?) "
+        "ON CONFLICT(session_id) DO UPDATE SET "
+        "ended_at = COALESCE(session_history.ended_at, excluded.ended_at), "
+        "saved = MAX(session_history.saved, excluded.saved)",
+        (session_id, now, now, 1 if saved else 0),
     )
 
 
@@ -5027,36 +5036,54 @@ def _read_remote_ended(conn) -> dict | None:
 
 @app.post("/api/focus-session/active")
 def focus_session_active(payload: SessionActiveSync):
-    conn = get_connection()
-    if payload.active:
-        started_at = utc_now_naive().isoformat(sep=" ", timespec="seconds")
-        # a fresh session always starts unpaused; clear any leftover flags from a previous
-        # session that ended without going through the else-branch below (e.g. the
-        # FOCUS_SESSION_MAX_AGE_HOURS staleness auto-heal in _read_session_flag(), which only
-        # ever clears the three active/subject/started_at keys, not the rest).
-        _clear_session_flags(conn)
-        _history_session_started(conn, payload.session_id, payload.subject, payload.device)
-        _upsert_settings(conn, [
-            ("session_active", "1"),
-            ("session_subject", payload.subject or ""),
-            ("session_started_at", started_at),
-            ("session_device", payload.device or ""),
-            ("session_id", payload.session_id or ""),
-            ("session_todo_id", str(payload.todo_id) if payload.todo_id is not None else ""),
-            ("session_note", payload.note or ""),
-            ("session_start_trigger", payload.start_trigger or ""),
-        ])
-    else:
-        current = conn.execute("SELECT value FROM settings WHERE key = 'session_id'").fetchone()
-        current_id = current[0] if current else ""
-        # 別のセッションに変わっていたら(ほかの端末で止められた後、その端末で新しく始めた等)、
-        # 古いセッションの「終わった」でそちらの旗を下ろさない。番号を送らない旧版は従来どおり下ろす
-        if not payload.session_id or not current_id or current_id == payload.session_id:
+    with _session_end_lock:
+        conn = get_connection()
+        if payload.active:
+            # スリープ復帰後のブラウザリトライ等で、すでに開始・終了済みのsession_idが
+            # 遅れて届いても稼働フラグを復活・上書きしない(2026-12-16)
+            if payload.session_id:
+                existing = conn.execute(
+                    "SELECT ended_at FROM session_history WHERE session_id = ?",
+                    (payload.session_id,),
+                ).fetchone()
+                ended = _read_remote_ended(conn)
+                if existing is not None or (ended and ended.get("session_id") == payload.session_id):
+                    conn.close()
+                    reason = (
+                        "already_ended"
+                        if (existing is not None and existing[0] is not None)
+                        or (ended and ended.get("session_id") == payload.session_id)
+                        else "duplicate_start"
+                    )
+                    return {"ok": True, "ignored": reason}
+            started_at = utc_now_naive().isoformat(sep=" ", timespec="seconds")
+            # a fresh session always starts unpaused; clear any leftover flags from a previous
+            # session that ended without going through the else-branch below (e.g. the
+            # FOCUS_SESSION_MAX_AGE_HOURS staleness auto-heal in _read_session_flag(), which only
+            # ever clears the three active/subject/started_at keys, not the rest).
             _clear_session_flags(conn)
-        _history_session_ended(conn, payload.session_id or current_id)
-    conn.commit()
-    conn.close()
-    return {"ok": True}
+            _history_session_started(conn, payload.session_id, payload.subject, payload.device)
+            _upsert_settings(conn, [
+                ("session_active", "1"),
+                ("session_subject", payload.subject or ""),
+                ("session_started_at", started_at),
+                ("session_device", payload.device or ""),
+                ("session_id", payload.session_id or ""),
+                ("session_todo_id", str(payload.todo_id) if payload.todo_id is not None else ""),
+                ("session_note", payload.note or ""),
+                ("session_start_trigger", payload.start_trigger or ""),
+            ])
+        else:
+            current = conn.execute("SELECT value FROM settings WHERE key = 'session_id'").fetchone()
+            current_id = current[0] if current else ""
+            # 別のセッションに変わっていたら(ほかの端末で止められた後、その端末で新しく始めた等)、
+            # 古いセッションの「終わった」でそちらの旗を下ろさない。番号を送らない旧版は従来どおり下ろす
+            if not payload.session_id or not current_id or current_id == payload.session_id:
+                _clear_session_flags(conn)
+            _history_session_ended(conn, payload.session_id or current_id)
+        conn.commit()
+        conn.close()
+        return {"ok": True}
 
 
 # pause/resumeを別デバイス側の表示(ピア間バナー・FocusGuardの常駐バッジ)に反映するための同期。
@@ -5066,27 +5093,36 @@ def focus_session_active(payload: SessionActiveSync):
 # という既存の単純計算をそのまま使い続けられるようにする(pauseの概念を表示側に持ち込まずに済む)。
 @app.post("/api/focus-session/pause")
 def focus_session_pause(payload: SessionPauseSync):
-    conn = get_connection()
-    if payload.paused:
-        # 一時停止中の経過時間も残す。ほかの端末から止めた時の分数と、そのパネルの表示に使う
-        # (started_atは再開時にしかずらさないので、一時停止中は「今−開始時刻」が実際より伸びていく)
-        _upsert_settings(conn, [
-            ("session_paused", "1"),
-            ("session_paused_elapsed_ms", str(max(0, payload.elapsed_ms))),
-        ])
-    else:
-        new_started_at = (utc_now_naive() - timedelta(milliseconds=payload.elapsed_ms)).isoformat(
-            sep=" ", timespec="seconds"
+    with _session_end_lock:
+        conn = get_connection()
+        active, _, _ = _read_session_flag(
+            conn, "session_active", "session_subject", "session_started_at"
         )
-        conn.execute(
-            "INSERT INTO settings (key, value) VALUES ('session_started_at', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (new_started_at,),
-        )
-        conn.execute("DELETE FROM settings WHERE key IN ('session_paused', 'session_paused_elapsed_ms')")
-    conn.commit()
-    conn.close()
-    return {"ok": True}
+        current_row = conn.execute("SELECT value FROM settings WHERE key = 'session_id'").fetchone()
+        current_id = current_row[0] if current_row else ""
+        if not active or (payload.session_id and current_id and current_id != payload.session_id):
+            conn.close()
+            return {"ok": True, "ignored": "session_mismatch"}
+        if payload.paused:
+            # 一時停止中の経過時間も残す。ほかの端末から止めた時の分数と、そのパネルの表示に使う
+            # (started_atは再開時にしかずらさないので、一時停止中は「今−開始時刻」が実際より伸びていく)
+            _upsert_settings(conn, [
+                ("session_paused", "1"),
+                ("session_paused_elapsed_ms", str(max(0, payload.elapsed_ms))),
+            ])
+        else:
+            new_started_at = (utc_now_naive() - timedelta(milliseconds=payload.elapsed_ms)).isoformat(
+                sep=" ", timespec="seconds"
+            )
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('session_started_at', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (new_started_at,),
+            )
+            conn.execute("DELETE FROM settings WHERE key IN ('session_paused', 'session_paused_elapsed_ms')")
+        conn.commit()
+        conn.close()
+        return {"ok": True}
 
 
 # クライアント側のactive:false送信(discard/finish時)が何らかの理由でサーバーに届かないと

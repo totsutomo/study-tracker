@@ -172,11 +172,15 @@ function api(path, options = {}, retries = 3) {
 }
 
 // timeoutMs: 返事が来ないまま待ち続けないよう、その時間で打ち切って失敗扱いにする(気分のDone、2026-10-06)
+// shouldRetry: リトライ直前(待機後)に再確認し、falseなら古いリトライを打ち切る(スリープ復帰後の再送防止、2026-12-16)
 async function apiRequest(path, options = {}, retries = 3) {
-  const { timeoutMs, ...fetchOptions } = options;
+  const { timeoutMs, shouldRetry, ...fetchOptions } = options;
   apiProgressStart();
   try {
     for (let attempt = 0; ; attempt++) {
+      if (attempt > 0 && shouldRetry && !shouldRetry(attempt)) {
+        throw new Error("Retry aborted");
+      }
       const abort = timeoutMs ? new AbortController() : null;
       const abortTimer = abort && setTimeout(() => abort.abort(), timeoutMs);
       try {
@@ -193,6 +197,7 @@ async function apiRequest(path, options = {}, retries = 3) {
         return data;
       } catch (err) {
         if (attempt >= retries) throw err;
+        if (shouldRetry && !shouldRetry(attempt + 1)) throw err;
         await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
       } finally {
         clearTimeout(abortTimer);
@@ -2205,6 +2210,17 @@ function currentElapsedMs() {
   return accumulatedMs + (segmentStart ? Date.now() - segmentStart : 0);
 }
 
+// セッション開始・一時停止・カウントダウン同期のリトライ猶予。タブがスリープから数時間後に
+// 復帰した際、古いセッションの開始/一時停止リクエストが再送されるのを防ぐ(2026-12-16)
+const SESSION_SYNC_RETRY_WINDOW_MS = 60 * 1000;
+
+function makeSessionRetryGuard(expectedSessionId) {
+  const sentAt = Date.now();
+  return () =>
+    (!expectedSessionId || sessionId === expectedSessionId) &&
+    Date.now() - sentAt < SESSION_SYNC_RETRY_WINDOW_MS;
+}
+
 // keeps the server aware of the countdown's true end time so the existing push-notification
 // cron (already polling for ToDo/event reminders) can catch completion even if this tab is
 // fully backgrounded/suspended and its own setInterval never runs notifyLocal(). Best-effort:
@@ -2213,6 +2229,7 @@ function syncFocusSessionServer(remainingSeconds, subject) {
   api("/api/focus-session/sync", {
     method: "POST",
     body: JSON.stringify({ remaining_seconds: remainingSeconds, subject: subject || null }),
+    shouldRetry: remainingSeconds !== null ? makeSessionRetryGuard(sessionId) : undefined,
   }).catch(() => {});
 }
 
@@ -2244,6 +2261,7 @@ function syncSessionActiveFlag(active, subject, extra = {}) {
     method: "POST",
     body: JSON.stringify({ active, subject: subject || null, device: active ? THIS_DEVICE_KIND : null, ...extra }),
     keepalive: true,
+    shouldRetry: active ? makeSessionRetryGuard(extra.session_id || sessionId) : undefined,
   }).catch(() => {});
 }
 
@@ -2257,10 +2275,12 @@ function syncSessionActiveFlag(active, subject, extra = {}) {
 // 残り、peer-session-bannerが「Paused」ではなく経過時間表示のまま延々スタックする
 // (syncSessionActiveFlagで既に対策済みの同じバグ系統、2026-09-07に発現を確認)。
 function syncFocusSessionPause(paused, elapsedMs) {
+  const currentSessionId = sessionId;
   api("/api/focus-session/pause", {
     method: "POST",
-    body: JSON.stringify({ paused, elapsed_ms: Math.round(elapsedMs) }),
+    body: JSON.stringify({ paused, elapsed_ms: Math.round(elapsedMs), session_id: currentSessionId }),
     keepalive: true,
+    shouldRetry: makeSessionRetryGuard(currentSessionId),
   }).catch(() => {});
 }
 
